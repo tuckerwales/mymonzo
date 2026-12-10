@@ -56,6 +56,7 @@ export function config(overrides: Partial<AppConfig> = {}): AppConfig {
     publicBaseUrl: "https://example.test",
     webhookSecret: "s3cret",
     tokenFile: "/dev/null",
+    settingsFile: "/dev/null",
     accountIds: undefined,
     accountTypes: ["uk_retail", "uk_retail_joint"],
     spendAlertThresholdPence: 5000,

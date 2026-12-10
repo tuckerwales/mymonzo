@@ -57,7 +57,7 @@ async function api(path, { method = "GET", body } = {}) {
   } catch {
     // empty body
   }
-  if (res.status === 401 && path !== "/api/login") {
+  if (res.status === 401 && path !== "/api/login" && path !== "/api/setup") {
     renderLogin();
     throw new HttpError(401, "Not logged in");
   }
@@ -293,10 +293,46 @@ function renderLogin() {
   input.focus();
 }
 
-function renderDisabled() {
-  app.replaceChildren(h("main", { class: "message-page" },
-    h("h1", { text: "Web interface disabled" }),
-    h("p", {}, "Set ", h("code", { text: "WEB_PASSWORD" }), " in the server's environment and restart it to use the dashboard.")));
+/** First run: claim the install with the setup code from the server logs and choose a password. */
+function renderSetupClaim() {
+  const error = h("p", { class: "error-text", role: "alert" });
+  const code = h("input", { class: "input", name: "code", autocomplete: "off", spellcheck: "false", required: true, placeholder: "XXXX-XXXX-XXXX", "aria-label": "Setup code" });
+  const password = h("input", { class: "input", type: "password", name: "new-password", autocomplete: "new-password", required: true, minlength: "10", placeholder: "At least 10 characters", "aria-label": "Password" });
+  const confirm = h("input", { class: "input", type: "password", name: "confirm-password", autocomplete: "new-password", required: true, placeholder: "Type it again", "aria-label": "Confirm password" });
+  const button = h("button", { class: "btn primary", type: "submit", text: "Continue" });
+  const form = h("form", {
+    onSubmit: async (e) => {
+      e.preventDefault();
+      error.textContent = "";
+      if (password.value !== confirm.value) {
+        error.textContent = "The passwords don't match.";
+        confirm.select();
+        return;
+      }
+      button.disabled = true;
+      try {
+        await api("/api/setup", { method: "POST", body: { code: code.value, password: password.value } });
+        location.hash = "#/setup";
+        await boot();
+      } catch (err) {
+        error.textContent = err.message;
+        button.disabled = false;
+      }
+    },
+  },
+  h("label", { class: "field" }, h("span", { text: "Setup code" }), code),
+  h("p", { class: "small muted hint" }, "The server prints it when it starts. With Docker: ",
+    h("code", { text: "docker compose -f deploy/docker-compose.yml logs app | grep setup_code" })),
+  h("label", { class: "field" }, h("span", { text: "Choose a password" }), password),
+  h("label", { class: "field" }, h("span", { text: "Confirm password" }), confirm),
+  button, error);
+  app.replaceChildren(h("div", { class: "login" },
+    h("div", { class: "card wide" },
+      h("span", { class: "brand-mark", "aria-hidden": "true", text: "m" }),
+      h("h1", { text: "Welcome to mymonzo" }),
+      h("p", { class: "muted small", text: "Let's get you set up. First, prove this is your server and choose the password for this dashboard." }),
+      form)));
+  code.focus();
 }
 
 // ---------------------------------------------------------------- shared components
@@ -739,6 +775,213 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeDrawer();
 });
 
+// ---------------------------------------------------------------- setup
+
+function actionButton(label, fn, cls = "btn") {
+  const b = h("button", { class: cls, type: "button", text: label });
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try {
+      await fn();
+    } catch (err) {
+      if (err.status !== 401) toast(err.message);
+    } finally {
+      b.disabled = false;
+    }
+  });
+  return b;
+}
+
+function copyable(text) {
+  const pre = h("pre", { class: "code", text });
+  const button = h("button", { class: "btn small-btn", type: "button", text: "Copy" });
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+      setTimeout(() => (button.textContent = "Copy"), 1500);
+    } catch {
+      getSelection().selectAllChildren(pre);
+    }
+  });
+  return h("div", { class: "copyable" }, pre, button);
+}
+
+/** The Monzo API client form: used by the setup steps and the Settings page. */
+function monzoClientForm(st, onSaved) {
+  const error = h("p", { class: "error-text", role: "alert" });
+  const id = h("input", { class: "input", name: "client_id", autocomplete: "off", spellcheck: "false", required: true, placeholder: "oauth2client_…", value: st.oauth.client_id ?? "" });
+  const secret = h("input", { class: "input", type: "password", name: "client_secret", autocomplete: "off", required: true, placeholder: "mnzconf.…" });
+  const button = h("button", { class: "btn primary", type: "submit", text: "Save" });
+  return h("form", {
+    class: "stack-form",
+    onSubmit: async (e) => {
+      e.preventDefault();
+      button.disabled = true;
+      error.textContent = "";
+      try {
+        await api("/api/settings/monzo-client", { method: "POST", body: { client_id: id.value, client_secret: secret.value } });
+        toast("Monzo client saved.");
+        await onSaved();
+      } catch (err) {
+        error.textContent = err.message;
+        button.disabled = false;
+      }
+    },
+  },
+  h("label", { class: "field" }, h("span", { text: "Client ID" }), id),
+  h("label", { class: "field" }, h("span", { text: "Client secret" }), secret),
+  h("div", {}, button), error);
+}
+
+/** Guided setup: each step unlocks the next, driven by /api/status. */
+function setupView() {
+  const el = h("div", { class: "setup" },
+    h("div", { class: "page-head" }, h("div", {},
+      h("h1", { text: "Set up" }),
+      h("p", { class: "muted", text: "A few steps to connect your Monzo account. You can come back here any time from Settings." }))));
+  const list = h("ol", { class: "steps" }, h("li", { class: "muted", text: "Loading…" }));
+  el.append(list);
+  const { params } = route();
+  const justConnected = Boolean(params.get("connected"));
+  let editingClient = false;
+
+  async function load() {
+    let st;
+    try {
+      st = await api("/api/status");
+    } catch (err) {
+      if (err.status !== 401) list.replaceChildren(h("li", { class: "banner warn", text: err.message }));
+      return;
+    }
+    const m = st.monzo;
+    const hasTokens = !["no_client", "not_connected", "expired"].includes(m.state);
+    const synced = st.sync.some((r) => r.last_sync_at);
+    const steps = [];
+
+    // 1. API client
+    steps.push({
+      title: "Create a Monzo API client",
+      done: st.oauth.configured && !editingClient,
+      body: () => st.locked.monzo_client
+        ? [h("p", { text: "Your Monzo client is set by environment variables on the server, so there's nothing to do here." })]
+        : [
+          h("p", { text: "Monzo lets you use its API with your own account through a personal “client”. Making one takes a minute:" }),
+          h("ol", { class: "instructions" },
+            h("li", {}, "Sign in at ", h("a", { href: "https://developers.monzo.com", target: "_blank", rel: "noopener", text: "developers.monzo.com" }),
+              " with your Monzo email address. Monzo emails you a link, then asks you to approve the sign-in in the app."),
+            h("li", {}, "Choose ", h("strong", { text: "Clients" }), ", then ", h("strong", { text: "New OAuth Client" }), "."),
+            h("li", {}, "Name and description can be anything, e.g. ", h("code", { text: "mymonzo" }), ". Leave the logo empty."),
+            h("li", {}, "For ", h("strong", { text: "Redirect URLs" }), ", paste exactly:", st.oauth.redirect_uri ? copyable(st.oauth.redirect_uri) : h("p", { class: "small", text: "(unknown: set PUBLIC_BASE_URL on the server)" })),
+            h("li", {}, "Set ", h("strong", { text: "Confidentiality" }), " to ", h("strong", { text: "Confidential" }), ". Otherwise Monzo logs you out every 6 hours."),
+            h("li", { text: "Submit, open the new client, and copy its Client ID and Client secret here:" })),
+          monzoClientForm(st, async () => {
+            editingClient = false;
+            await load();
+          }),
+        ],
+      summary: st.oauth.client_id
+        ? [h("span", {}, h("code", { text: st.oauth.client_id })), !st.locked.monzo_client ? h("button", { class: "link-btn", type: "button", text: "Change", onClick: () => { editingClient = true; load(); } }) : null]
+        : null,
+    });
+
+    // 2. Log in to Monzo
+    steps.push({
+      title: "Connect your Monzo account",
+      done: hasTokens,
+      body: () => [
+        m.state === "expired" ? h("p", { class: "banner warn", text: "Your Monzo login has expired. Connect again." }) : null,
+        h("p", { text: "You'll go to Monzo, enter your email address, and Monzo emails you a link. Open that link on this device to come back here." }),
+        h("div", { class: "setting-actions" }, h("a", { class: "btn primary", href: "/oauth/start?next=setup", text: "Connect Monzo" })),
+      ],
+    });
+
+    // 3. Approve in the app
+    steps.push({
+      title: "Approve access in the Monzo app",
+      done: m.state === "connected",
+      body: () => [
+        h("p", { text: "Monzo asks you to confirm new connections in its app. Open the app, approve access for your client, then come back and check." }),
+        m.state === "error" ? h("p", { class: "small muted", text: m.error }) : null,
+        h("div", { class: "setting-actions" }, actionButton("Check again", load, "btn primary")),
+      ],
+      summary: m.accounts?.length ? m.accounts.map((a) => a.name).join(", ") : null,
+    });
+
+    // 4. Load history
+    if (st.database) {
+      const full = justConnected;
+      steps.push({
+        title: "Load your transactions",
+        done: synced,
+        body: () => [
+          full
+            ? h("p", {}, "Monzo only shares history older than 90 days in the ", h("strong", { text: "first 5 minutes" }), " after you connect, so import everything now.")
+            : h("p", { text: "Load the last 90 days now. For older history, connect again and import straight away, or import Monzo's CSV export from Settings." }),
+          h("div", { class: "setting-actions" },
+            actionButton(full ? "Import full history" : "Load last 90 days", async () => {
+              const r = await api("/api/sync", { method: "POST", body: { full } });
+              const failed = r.sync.filter((x) => x.last_error);
+              toast(failed.length ? `Some accounts failed: ${failed.map((x) => x.last_error).join("; ")}` : "Transactions loaded.");
+              await loadAccounts();
+              await load();
+            }, "btn primary")),
+        ],
+        summary: synced ? `${st.sync.reduce((a, r) => a + r.transactions, 0).toLocaleString("en-GB")} transactions stored` : null,
+      });
+    }
+
+    // 5. Webhook
+    steps.push({
+      title: "Turn on real-time updates",
+      optional: !st.webhook.expected_url_set,
+      done: st.webhook.registered,
+      body: () => st.webhook.expected_url_set
+        ? [
+          h("p", { text: "Ask Monzo to tell this server about each payment the moment it happens." }),
+          h("div", { class: "setting-actions" }, actionButton("Register webhook", async () => {
+            await api("/api/webhook", { method: "POST" });
+            toast("Webhook registered.");
+            await load();
+          }, "btn primary")),
+        ]
+        : [
+          h("p", {}, "Monzo can only reach a public HTTPS address. Set ", h("code", { text: "PUBLIC_BASE_URL" }),
+            " on the server (a deployed domain, or a tunnel) to turn this on. Until then, new transactions arrive with the regular sync",
+            st.sync_interval_minutes > 0 ? ` every ${st.sync_interval_minutes} minutes.` : "."),
+        ],
+    });
+
+    // The current step is the first required one not done. Optional steps before it (or once
+    // everything required is done) stay open but don't block.
+    const current = steps.findIndex((x) => !x.done && !x.optional);
+    const allDone = current === -1;
+
+    list.replaceChildren(...steps.map((step, i) => {
+      const open = !step.done && (i === current || (step.optional && (allDone || i < current)));
+      const stateName = step.done ? "done" : open ? "current" : "todo";
+      const tag = step.done ? "Done" : step.optional ? "Optional" : null;
+      return h("li", { class: `step ${stateName}`, "aria-current": i === current ? "step" : undefined },
+        h("div", { class: "step-head" },
+          h("span", { class: "step-num", "aria-hidden": "true", text: step.done ? "✓" : String(i + 1) }),
+          h("h2", { text: step.title }),
+          tag ? h("span", { class: "step-tag", text: tag }) : null),
+        step.done && step.summary ? h("div", { class: "step-summary small muted" }, step.summary) : null,
+        open ? h("div", { class: "step-body" }, step.body()) : null);
+    }));
+
+    if (allDone) {
+      list.append(h("li", { class: "step finish" },
+        h("div", { class: "step-head" }, h("span", { class: "step-num", "aria-hidden": "true", text: "★" }), h("h2", { text: "All set" })),
+        h("div", { class: "step-body" },
+          h("p", { text: "Your transactions are in. Agent access, password and history imports are under Settings." }),
+          h("div", { class: "setting-actions" }, h("a", { class: "btn primary", href: "#/", text: "Go to your dashboard" })))));
+    }
+  }
+
+  return { el, init: load, refresh: () => load() };
+}
+
 // ---------------------------------------------------------------- settings
 
 function settingsView() {
@@ -750,20 +993,9 @@ function settingsView() {
   }
   el.append(body);
 
-  const action = (label, fn, cls = "btn") => {
-    const b = h("button", { class: cls, type: "button", text: label });
-    b.addEventListener("click", async () => {
-      b.disabled = true;
-      try {
-        await fn();
-      } catch (err) {
-        if (err.status !== 401) toast(err.message);
-      } finally {
-        b.disabled = false;
-      }
-    });
-    return b;
-  };
+  const action = actionButton;
+  let editingClient = false;
+  let newAgentToken = null; // shown once, right after it is made
 
   async function load() {
     let st;
@@ -778,12 +1010,13 @@ function settingsView() {
       connected: ["good", "Connected"],
       needs_approval: ["warning", "Waiting for approval in the Monzo app"],
       not_connected: ["", "Not connected"],
+      no_client: ["", "No API client yet"],
       expired: ["critical", "Login expired"],
       error: ["critical", "Error talking to Monzo"],
     }[m.state];
-    const connect = st.oauth.ready
+    const connect = st.oauth.configured
       ? h("a", { class: m.state === "connected" ? "btn" : "btn primary", href: "/oauth/start", text: m.state === "connected" ? "Reconnect" : "Connect Monzo" })
-      : null;
+      : h("a", { class: "btn primary", href: "#/setup", text: "Set up" });
 
     const monzoCard = h("div", { class: "card" },
       h("h2", { text: "Monzo" }),
@@ -794,11 +1027,18 @@ function settingsView() {
         : null,
       m.state === "needs_approval" ? h("p", { class: "small", text: "Monzo asks you to confirm new connections in its app (Strong Customer Authentication). Approve it there, then check again." }) : null,
       m.error ? h("p", { class: "small muted", text: m.error }) : null,
-      !st.oauth.ready
-        ? h("p", { class: "small" }, "To connect from here, set ", h("code", { text: `MONZO_REDIRECT_URI=${st.oauth.expected_redirect_uri ?? "<PUBLIC_BASE_URL>/oauth/callback"}` }),
-          " on the server and the same Redirect URL on your client at developers.monzo.com.")
-        : null,
-      h("div", { class: "setting-actions" }, connect, m.state !== "connected" && m.state !== "not_connected" ? action("Check again", load) : null));
+      h("dl", { class: "fields compact" },
+        h("dt", { text: "Client ID" }), h("dd", {}, st.oauth.client_id ? h("code", { text: st.oauth.client_id }) : "Not set"),
+        h("dt", { text: "Redirect URL" }), h("dd", {}, st.oauth.redirect_uri ? h("code", { text: st.oauth.redirect_uri }) : "Unknown")),
+      st.locked.monzo_client ? h("p", { class: "small muted", text: "The client is set by MONZO_CLIENT_ID and MONZO_CLIENT_SECRET on the server." }) : null,
+      editingClient ? monzoClientForm(st, async () => { editingClient = false; await load(); }) : null,
+      h("div", { class: "setting-actions" },
+        connect,
+        m.state !== "connected" && m.state !== "not_connected" && m.state !== "no_client" ? action("Check again", load) : null,
+        st.oauth.configured && !st.locked.monzo_client && !editingClient
+          ? action("Change client", async () => { editingClient = true; await load(); }, "btn ghost")
+          : null,
+        st.oauth.configured ? h("a", { class: "btn ghost", href: "#/setup", text: "Setup guide" }) : null));
 
     const webhookCard = h("div", { class: "card" },
       h("h2", { text: "Real-time updates" }),
@@ -808,7 +1048,7 @@ function settingsView() {
         ? h("ul", { class: "small muted plain-list" }, st.webhook.accounts.map((a) =>
           h("li", { text: `${a.name}: ${a.error ? `error (${a.error})` : a.registered ? "registered" : "not registered"}` })))
         : null,
-      !st.webhook.expected_url_set ? h("p", { class: "small", text: "Set PUBLIC_BASE_URL and WEBHOOK_SECRET on the server first." }) : null,
+      !st.webhook.expected_url_set ? h("p", { class: "small", text: "Needs a public HTTPS address: set PUBLIC_BASE_URL on the server (the Docker deployment does this for you)." }) : null,
       st.webhook.expected_url_set && m.state !== "connected" ? h("p", { class: "small muted", text: "Connect Monzo first, then register the webhook here." }) : null,
       h("div", { class: "setting-actions" },
         m.state === "connected" && st.webhook.expected_url_set
@@ -870,22 +1110,76 @@ function settingsView() {
         ]
         : h("p", { class: "small", text: "Set DATABASE_URL on the server to store transactions." }));
 
+    const addCommand = (token) => `claude mcp add --transport http mymonzo ${st.agent.mcp_url} \\\n  --header "Authorization: Bearer ${token}"`;
     const agentCard = h("div", { class: "card" },
       h("h2", { text: "Agent access (MCP)" }),
-      st.agent.mcp_enabled
-        ? [
-          h("p", { class: "sub", text: "Agents can query your transactions (read-only) at:" }),
-          h("pre", { class: "code", text: st.agent.mcp_url }),
-          h("p", { class: "small muted", text: "Add it to Claude Code:" }),
-          h("pre", { class: "code", text: `claude mcp add --transport http mymonzo ${st.agent.mcp_url} \\\n  --header "Authorization: Bearer $AGENT_API_TOKEN"` }),
-        ]
-        : [
-          h("p", { class: "sub", text: "Let AI agents query your transactions, read-only, over the network." }),
-          h("div", { class: "status", text: "Disabled" }),
-          h("p", { class: "small" }, "Set ", h("code", { text: "AGENT_API_TOKEN" }), " on the server (a long random string) to enable ", h("code", { text: "/mcp" }), "."),
-        ]);
+      h("p", { class: "sub", text: "Let AI agents query your transactions, read-only, over the network." }),
+      !st.agent.available
+        ? h("p", { class: "small", text: "Needs the transactions database (DATABASE_URL)." })
+        : newAgentToken
+          ? [
+            h("div", { class: "status good", text: "Enabled" }),
+            h("p", { class: "small" }, h("strong", { text: "Copy this token now:" }), " it won't be shown again."),
+            copyable(newAgentToken),
+            h("p", { class: "small muted", text: "Add it to Claude Code:" }),
+            copyable(addCommand(newAgentToken)),
+          ]
+          : st.agent.mcp_enabled
+            ? [
+              h("div", { class: "status good", text: "Enabled" }),
+              h("p", { class: "small muted", text: "Agents connect to:" }),
+              h("pre", { class: "code", text: st.agent.mcp_url }),
+              h("p", { class: "small muted", text: "Add it to Claude Code:" }),
+              h("pre", { class: "code", text: addCommand("<your token>") }),
+            ]
+            : h("div", { class: "status", text: "Off" }),
+      st.agent.available && st.locked.agent_token
+        ? h("p", { class: "small muted", text: "The token is set by AGENT_API_TOKEN on the server." })
+        : null,
+      st.agent.available && !st.locked.agent_token
+        ? h("div", { class: "setting-actions" },
+          action(st.agent.mcp_enabled ? "New token" : "Turn on", async () => {
+            if (st.agent.mcp_enabled && !confirm("Make a new token? Agents using the old one stop working.")) return;
+            newAgentToken = (await api("/api/settings/agent-token", { method: "POST" })).token;
+            await load();
+          }, st.agent.mcp_enabled ? "btn" : "btn primary"),
+          st.agent.mcp_enabled
+            ? action("Turn off", async () => {
+              await api("/api/settings/agent-token", { method: "DELETE" });
+              newAgentToken = null;
+              await load();
+            }, "btn ghost")
+            : null)
+        : null);
 
-    body.replaceChildren(monzoCard, webhookCard, dataCard, st.database ? importCard() : null, agentCard);
+    const passwordCard = st.locked.password ? null : (() => {
+      const error = h("p", { class: "error-text", role: "alert" });
+      const current = h("input", { class: "input", type: "password", autocomplete: "current-password", required: true, "aria-label": "Current password", placeholder: "Current password" });
+      const next = h("input", { class: "input", type: "password", autocomplete: "new-password", required: true, minlength: "10", "aria-label": "New password", placeholder: "New password (10+ characters)" });
+      const button = h("button", { class: "btn", type: "submit", text: "Change password" });
+      return h("div", { class: "card" },
+        h("h2", { text: "Password" }),
+        h("p", { class: "sub", text: "Changing it logs out every other browser." }),
+        h("form", {
+          class: "stack-form",
+          onSubmit: async (e) => {
+            e.preventDefault();
+            button.disabled = true;
+            error.textContent = "";
+            try {
+              await api("/api/settings/password", { method: "POST", body: { current: current.value, password: next.value } });
+              current.value = next.value = "";
+              toast("Password changed.");
+            } catch (err) {
+              error.textContent = err.message;
+            } finally {
+              button.disabled = false;
+            }
+          },
+        }, current, next, h("div", {}, button), error));
+    })();
+
+    body.replaceChildren(...[monzoCard, webhookCard, dataCard, st.database ? importCard() : null, agentCard, passwordCard].filter(Boolean));
   }
 
   return { el, init: load, refresh: () => {} };
@@ -990,7 +1284,7 @@ function importCard() {
 
 // ---------------------------------------------------------------- router & boot
 
-const VIEWS = { "/": overviewView, "/transactions": transactionsView, "/settings": settingsView };
+const VIEWS = { "/": overviewView, "/transactions": transactionsView, "/settings": settingsView, "/setup": setupView };
 
 function render() {
   closeDrawer();
@@ -1000,7 +1294,7 @@ function render() {
   const view = make();
   state.view = view;
   app.replaceChildren(...shell(view.el));
-  document.title = `${{ "/": "Overview", "/transactions": "Transactions", "/settings": "Settings" }[path] ?? "Overview"} · mymonzo`;
+  document.title = `${{ "/": "Overview", "/transactions": "Transactions", "/settings": "Settings", "/setup": "Set up" }[path] ?? "Overview"} · mymonzo`;
   view.init?.();
   window.scrollTo(0, 0);
 }
@@ -1012,8 +1306,10 @@ async function boot() {
     app.replaceChildren(h("main", { class: "message-page" }, h("h1", { text: "Can't reach the server" }), h("p", { text: err.message })));
     return;
   }
-  if (!state.session.enabled) return renderDisabled();
+  if (state.session.setup_required) return renderSetupClaim();
   if (!state.session.authenticated) return renderLogin();
+  // Not connected to Monzo yet: start on the setup steps.
+  if (!state.session.monzo_ready && !location.hash.replace(/^#\/?/, "")) location.hash = "#/setup";
   connectEvents();
   await loadAccounts();
   render();
