@@ -2,6 +2,7 @@
   "name": "mymonzo",
   "version": "0.1.0",
   "description": "Personal integration with the Monzo developer API: transaction webhooks, a real-time Postgres transactions database with an MCP server for agents, feed items, pots and more.",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {

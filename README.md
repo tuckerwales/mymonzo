@@ -1,5 +1,7 @@
 # mymonzo
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **Your Monzo account in your own Postgres database, in real time.** A self-hosted companion built on the
 [Monzo developer API](https://docs.monzo.com): it keeps a live copy of every transaction, gives you a private web
 dashboard over it, lets AI agents answer questions about your money (read-only), and runs your own code on every
@@ -583,3 +585,7 @@ Contributions are welcome. Please open an issue to discuss larger changes first,
 - Amounts are integers in minor units (pence); negative means money out.
 - After the first 5 minutes of a login, transaction history is limited to the last 90 days.
 - Access tokens last about 6 hours. Only confidential clients get refresh tokens, which are single use.
+
+## License
+
+[MIT](LICENSE). Monzo is a trademark of Monzo Bank Ltd; this project is independent and not endorsed by Monzo.
