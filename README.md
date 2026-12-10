@@ -1,40 +1,202 @@
 # mymonzo
 
-A personal integration with the [Monzo developer API](https://docs.monzo.com). It:
+A self-hosted companion for your own [Monzo](https://monzo.com) account, built on the
+[Monzo developer API](https://docs.monzo.com). It keeps a real-time Postgres copy of your transactions, gives you
+a web dashboard over it, lets AI agents query it safely, and runs your own code on every payment.
 
-- logs in with OAuth and keeps the access token fresh (refresh tokens are rotated and persisted),
-- subscribes to **transaction webhooks** and runs your own handlers on every `transaction.created` event,
-- creates **feed items** in the Monzo app (from handlers or the CLI),
-- keeps a **real-time Postgres database** of your transactions, pots and balances,
-- exposes that database to **agents** over MCP (Claude Code, Claude Desktop, or any MCP client),
-- has a **web dashboard** (balance, spending charts, searchable transactions that update live) and
-  **deploys to a server** with Docker and automatic HTTPS,
-- covers the rest of the personal API: accounts, balance, transactions, metadata annotations, pots, attachments and receipts.
+- **Real-time transactions database**: every transaction, pot and balance stored in Postgres the moment it happens.
+- **Web dashboard**: balance, spending charts, and searchable transactions that update live.
+- **Agent access over MCP**: read-only tools for Claude Code, Claude Desktop or any MCP client.
+- **Transaction webhooks**: run your own handlers on every payment (alerts, round-ups, anything).
+- **Feed items**: post cards into the Monzo app from handlers or the CLI.
+- **Full history import** from Monzo's CSV export, beyond the API's 90-day limit.
+- **Personal and joint accounts**, both picked up automatically.
+- **One-command deployment** with Docker and automatic HTTPS.
 
-TypeScript on Node 22+. Runtime dependencies are only `pg` and the MCP SDK; the Monzo side uses built-in `fetch` and `node:http`.
+TypeScript on Node.js 22+. Runtime dependencies are only `pg`, `zod` and the MCP SDK; the Monzo side uses
+built-in `fetch` and `node:http`.
+
+> [!NOTE]
+> Monzo's developer API is for accessing **your own** account. This project is not affiliated with or endorsed by
+> Monzo, and it is not a way to build apps for other people.
+
+## Contents
+
+- [Requirements](#requirements)
+- [Quick start (local)](#quick-start-local)
+- [Deploying to a server](#deploying-to-a-server)
+- [Configuration](#configuration)
+- [Receiving transaction webhooks](#receiving-transaction-webhooks)
+- [Transactions database](#transactions-database)
+- [Using it from an agent (MCP)](#using-it-from-an-agent-mcp)
+- [Feed items](#feed-items)
+- [CLI reference](#cli-reference)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+
+## Requirements
+
+| For | You need |
+| --- | --- |
+| Everything | A Monzo account, and the Monzo app on your phone (to approve API access) |
+| Running locally | [Node.js](https://nodejs.org) 22 or newer, and Git |
+| The database and dashboard | Postgres 14 or newer. [Docker](https://docs.docker.com/get-docker/) with Compose v2 gives you one with a single command |
+| Live webhooks locally | A tunnel such as [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) or [ngrok](https://ngrok.com) |
+| Deploying | A Linux server with Docker, a domain name, and ports 80 and 443 open |
+
+## Quick start (local)
+
+This gets you from nothing to a dashboard of your transactions on <http://localhost:3000> in about ten minutes.
+To run it on a server instead, skip to [Deploying to a server](#deploying-to-a-server).
+
+### 1. Create a Monzo API client
+
+1. Sign in at <https://developers.monzo.com> with your Monzo email address (you'll get a magic link), and approve
+   the sign-in in the Monzo app.
+2. Go to **Clients > New OAuth Client** and fill in:
+
+   | Field | Value |
+   | --- | --- |
+   | Name | anything, e.g. `mymonzo` |
+   | Logo URL | leave empty |
+   | Redirect URLs | `http://localhost:8765/oauth/callback` |
+   | Description | anything |
+   | Confidentiality | **Confidential** (only confidential clients get refresh tokens; otherwise you must log in again every ~6 hours) |
+
+3. Keep the page open: you need the **Client ID** (`oauth2client_...`) and **Client secret** (`mnzconf....`).
+
+### 2. Install
+
+```sh
+git clone https://github.com/tuckerwales/mymonzo.git
+cd mymonzo
+npm install
+```
+
+### 3. Configure
+
+```sh
+cp .env.example .env
+npm run cli -- secret       # prints a random value for WEBHOOK_SECRET
+```
+
+Edit `.env` and set:
+
+```ini
+MONZO_CLIENT_ID=oauth2client_...      # from step 1
+MONZO_CLIENT_SECRET=mnzconf....       # from step 1
+WEBHOOK_SECRET=...                    # the output of `npm run cli -- secret`
+```
+
+### 4. Log in to Monzo
+
+```sh
+npm run cli -- login
+```
+
+1. Open the URL it prints and enter your Monzo email address.
+2. Click the magic link Monzo emails you. The browser shows "Almost there" and the CLI saves your tokens to
+   `.data/tokens.json` (readable only by you).
+3. **Open the Monzo app and approve access** for your client (Strong Customer Authentication). Until you do,
+   every API call fails with `forbidden.insufficient_permissions`.
+
+Check it worked:
+
+```sh
+npm run cli -- whoami
+npm run cli -- balance
+```
+
+You can stop here if you only want the CLI. The rest sets up the database and dashboard.
+
+### 5. Start the database and load your history
+
+```sh
+docker compose up -d        # Postgres 17 on localhost:5432 (data kept in a Docker volume)
+```
+
+Add these to `.env` (choose your own dashboard password):
+
+```ini
+DATABASE_URL=postgres://mymonzo:mymonzo@localhost:5432/mymonzo
+WEB_PASSWORD=choose-a-password
+```
+
+Then load your transactions:
+
+```sh
+npm run cli -- db sync      # creates the schema and loads the last 89 days
+```
+
+> [!TIP]
+> Monzo only returns **more than 90 days** of history in the first 5 minutes after you log in. For your full
+> history, run `npm run cli -- login` again (and approve in the app), then `npm run cli -- db sync --full`
+> straight away. You can also [import Monzo's CSV export](#importing-history-from-monzos-export) at any time.
+
+Any Postgres 14+ works in place of Docker (Supabase, Neon, RDS, a local install): just point `DATABASE_URL` at it.
+
+### 6. Run it
+
+```sh
+npm run serve
+```
+
+Open <http://localhost:3000> and log in with `WEB_PASSWORD`. The server re-syncs every 15 minutes, so new
+transactions appear on their own. For **instant** updates and to run your own code on each payment, set up
+[webhooks](#receiving-transaction-webhooks) with a tunnel.
+
+Next steps:
+
+- Ask Claude about your spending: `.mcp.json` registers the [MCP server](#using-it-from-an-agent-mcp), so
+  Claude Code started in this directory picks it up automatically.
+- [Write your own transaction handler](#writing-your-own).
+- [Deploy it](#deploying-to-a-server) so it runs all the time.
 
 ## Deploying to a server
 
-`deploy/` holds a Docker Compose stack: the app, Postgres, and [Caddy](https://caddyserver.com) for automatic
-HTTPS. Any small VPS with Docker works.
+`deploy/` holds a production Docker Compose stack: the app, Postgres, and [Caddy](https://caddyserver.com) for
+automatic HTTPS (Let's Encrypt). Any small VPS with Docker works; the web interface does the Monzo login, so you
+don't need Node.js on the server.
 
-1. Point a domain (e.g. `money.example.com`) at the server with a DNS A/AAAA record, and open ports 80 and 443.
-2. At <https://developers.monzo.com>, create a **Confidential** OAuth client with Redirect URL
-   `https://money.example.com/oauth/callback`.
-3. On the server:
+1. **DNS**: point a domain (e.g. `money.example.com`) at the server with an A and/or AAAA record, and open ports
+   80 and 443. Caddy needs both to get a certificate.
+2. **Monzo client**: create a **Confidential** client at <https://developers.monzo.com> as in
+   [step 1 of the quick start](#1-create-a-monzo-api-client), but with Redirect URL
+   `https://money.example.com/oauth/callback` (your domain, exactly).
+3. **Configure**, on the server:
    ```sh
-   git clone <this repo> && cd mymonzo
-   cp deploy/.env.example deploy/.env    # fill in DOMAIN, Monzo client, WEB_PASSWORD and the secrets
-   docker compose -f deploy/docker-compose.yml up -d --build
+   git clone https://github.com/tuckerwales/mymonzo.git
+   cd mymonzo
+   cp deploy/.env.example deploy/.env
    ```
-4. Open `https://money.example.com`, log in with `WEB_PASSWORD`, and go to **Settings**:
-   1. **Connect Monzo**, click the magic link Monzo emails you, then approve access in the Monzo app and press **Check again**.
-   2. Press **Import full history** within 5 minutes if you want more than 90 days (Monzo's rule), or just **Sync now**.
+   Fill in `deploy/.env`. Generate each of `WEBHOOK_SECRET`, `POSTGRES_PASSWORD` and (optionally)
+   `AGENT_API_TOKEN` with:
+   ```sh
+   openssl rand -hex 32
+   ```
+   Use hex values: base64 can contain `/` and `+`, which break the database URL and the webhook path.
+4. **Start**:
+   ```sh
+   docker compose -f deploy/docker-compose.yml up -d --build
+   docker compose -f deploy/docker-compose.yml logs -f app    # wait for "listening", then Ctrl+C
+   ```
+5. **Connect Monzo**: open `https://money.example.com`, log in with `WEB_PASSWORD`, and go to **Settings**:
+   1. **Connect Monzo**, click the magic link Monzo emails you, approve access in the Monzo app, then press
+      **Check again**.
+   2. Within 5 minutes, press **Import full history** for everything, or just **Sync now** for the last 90 days.
    3. Press **Register webhook**. From then on transactions appear the moment they happen.
 
-Tokens live in the `appdata` volume and the database in `pgdata`. CLI commands run inside the container, e.g.
-`docker compose -f deploy/docker-compose.yml exec app node dist/cli.js db status`.
-To update: `git pull && docker compose -f deploy/docker-compose.yml up -d --build`.
+### Operating it
+
+| Task | Command (from the repository directory) |
+| --- | --- |
+| Update to the latest version | `git pull && docker compose -f deploy/docker-compose.yml up -d --build` |
+| View logs | `docker compose -f deploy/docker-compose.yml logs -f app` |
+| Run a CLI command | `docker compose -f deploy/docker-compose.yml exec app node dist/cli.js db status` |
+| Back up the database | `docker compose -f deploy/docker-compose.yml exec postgres pg_dump -U mymonzo mymonzo > backup.sql` |
+| Stop | `docker compose -f deploy/docker-compose.yml down` (data is kept) |
+
+Tokens live in the `appdata` volume and the database in `pgdata`. `down -v` deletes both.
 
 ### Web interface
 
@@ -42,7 +204,7 @@ To update: `git pull && docker compose -f deploy/docker-compose.yml up -d --buil
   before), spending per day or month, spending by category and merchant, pots, and recent activity.
 - **Transactions**: search and filter by text, category, direction, status and date, grouped by day. Click one for
   its details and the raw API data.
-- **Settings**: Monzo connection, webhook, sync status, and agent access.
+- **Settings**: Monzo connection, webhook, sync status, history import, and agent access.
 - **Live**: new transactions pop up and the page refreshes itself (server-sent events from Postgres `NOTIFY`).
 
 Security: one password (`WEB_PASSWORD`), HTTP-only signed session cookies (30 days), 10 wrong guesses per 15 minutes
@@ -58,39 +220,72 @@ claude mcp add --transport http mymonzo https://money.example.com/mcp \
   --header "Authorization: Bearer <AGENT_API_TOKEN>"
 ```
 
-## Local setup
+## Configuration
 
-1. Create a client at <https://developers.monzo.com> (Clients > New OAuth Client):
-   - **Redirect URL**: `http://localhost:8765/oauth/callback`
-   - **Confidentiality**: Confidential (so you get refresh tokens)
-2. Install and configure:
-   ```sh
-   npm install
-   cp .env.example .env
-   npm run cli -- secret          # paste the output into WEBHOOK_SECRET
-   ```
-   Fill in `MONZO_CLIENT_ID` and `MONZO_CLIENT_SECRET`.
-3. Log in:
-   ```sh
-   npm run cli -- login
-   ```
-   Open the printed URL, click the magic link Monzo emails you, then **approve access in the Monzo app**
-   (Strong Customer Authentication). Until you approve, API calls fail with `forbidden.insufficient_permissions`.
-   Tokens are stored in `.data/tokens.json` (mode 600).
-4. Check it worked:
-   ```sh
-   npm run cli -- whoami
-   npm run cli -- balance
-   ```
+All configuration is through environment variables. Locally they are read from `.env` in the working directory
+(real environment variables win); the Docker deployment reads `deploy/.env`. Annotated templates:
+[`.env.example`](.env.example) and [`deploy/.env.example`](deploy/.env.example).
+
+**Monzo**
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `MONZO_CLIENT_ID` | **required** | Client ID from developers.monzo.com |
+| `MONZO_CLIENT_SECRET` | **required** | Client secret from developers.monzo.com |
+| `MONZO_REDIRECT_URI` | `http://localhost:8765/oauth/callback` | Must exactly match the client's Redirect URL. Must be on localhost for `cli login`; must be `PUBLIC_BASE_URL` + `/oauth/callback` to connect from the web interface (the deployment sets this for you) |
+| `MONZO_ACCOUNT_IDS` | all matching accounts | Comma-separated account ids to use; `cli accounts` lists them |
+| `MONZO_ACCOUNT_TYPES` | `uk_retail,uk_retail_joint` | Account types used when `MONZO_ACCOUNT_IDS` is unset |
+| `TOKEN_FILE` | `.data/tokens.json` | Where OAuth tokens are stored |
+
+**Server and webhooks**
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` | `3000` | Port for the web interface, webhooks and `/healthz` |
+| `WEBHOOK_SECRET` | required for `serve` | Random secret in the webhook path. Generate with `npm run cli -- secret` |
+| `PUBLIC_BASE_URL` | unset | Public HTTPS URL that reaches `PORT` (a tunnel or your domain). Needed to register webhooks |
+| `SPEND_ALERT_THRESHOLD_PENCE` | `5000` | Feed item for single spends of this many pence or more; `0` disables |
+| `FEED_IMAGE_URL` | a placeholder icon | Image shown on feed items |
+
+**Database**
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DATABASE_URL` | unset | Postgres connection string. Enables the database, dashboard and agent tools |
+| `AGENT_DATABASE_URL` | `DATABASE_URL` | Connection for agent queries, ideally a [read-only role](#using-it-from-an-agent-mcp) |
+| `SYNC_INTERVAL_MINUTES` | `15` | How often `serve` re-syncs from the API; `0` disables |
+| `SYNC_RECONCILE_DAYS` | `14` | How many days back each periodic sync re-reads |
+
+**Web interface and agents**
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `WEB_PASSWORD` | unset (disabled) | Password for the web interface |
+| `SESSION_SECRET` | derived | Key for signing session cookies. Default: derived from `WEB_PASSWORD` and `WEBHOOK_SECRET` |
+| `AGENT_API_TOKEN` | unset (disabled) | Bearer token for the MCP endpoint at `/mcp` |
+| `TRUST_PROXY` | unset | Set to `1` behind a reverse proxy, so login rate limiting uses `X-Forwarded-For` |
 
 ## Receiving transaction webhooks
 
-Monzo needs a public HTTPS URL. For local development use a tunnel, for example
-`cloudflared tunnel --url http://localhost:3000` or `ngrok http 3000`, and put its URL in `PUBLIC_BASE_URL`.
+Monzo delivers webhooks to a public HTTPS URL. On a [deployed server](#deploying-to-a-server) that is your
+domain, and the Settings page registers it for you. Locally, use a tunnel:
 
-```sh
-npm run serve -- --register      # registers the webhook (idempotently) and starts the receiver
-```
+1. In a second terminal, start one and copy the HTTPS URL it prints:
+   ```sh
+   cloudflared tunnel --url http://localhost:3000    # or: ngrok http 3000
+   ```
+2. Put that URL in `.env`:
+   ```ini
+   PUBLIC_BASE_URL=https://random-words.trycloudflare.com
+   ```
+3. Register the webhook and start the receiver:
+   ```sh
+   npm run serve -- --register      # registers the webhook for every account (idempotently), then serves
+   ```
+
+Make a card payment and it shows up within seconds (in the logs, the database and the dashboard). Quick tunnels
+get a new URL each time they start: update `PUBLIC_BASE_URL` and run `--register` again, and remove the old
+registration with `npm run cli -- webhooks list` and `webhooks delete <id>`.
 
 The receiver listens on `POST /webhooks/monzo/<WEBHOOK_SECRET>` (plus `GET /healthz`). Monzo does not sign
 webhook requests, so two things protect you:
@@ -155,22 +350,10 @@ Monzo ──webhook──▶ serve ──upsert──▶ Postgres ──NOTIFY m
 - Rows are only rewritten when Monzo's copy changed, and every insert or real change fires a Postgres
   `NOTIFY` on the `monzo_transactions` channel with a small JSON payload.
 
-### Set up
+[Quick start step 5](#5-start-the-database-and-load-your-history) sets it up. Other database commands:
+`db migrate` (create or upgrade the schema; `serve` and `db sync` do this automatically), `db status`, and
+`db watch`, which prints transactions live as they are stored.
 
-```sh
-docker compose up -d                    # or use any Postgres 14+ (Supabase, Neon, RDS...)
-echo 'DATABASE_URL=postgres://mymonzo:mymonzo@localhost:5432/mymonzo' >> .env
-npm run cli -- db sync                  # creates the schema and backfills the last 89 days
-npm run serve -- --register             # now stays in sync in real time
-```
-
-Add `WEB_PASSWORD=...` to `.env` and the dashboard is at <http://localhost:3000>.
-
-Monzo only serves the last 90 days of history once a login is more than 5 minutes old. To import everything,
-run `npm run cli -- login` and then `npm run cli -- db sync --full` straight away.
-
-Other commands: `db migrate` (create or upgrade the schema; `serve` and `db sync` do this automatically),
-`db status`, and `db watch`, which prints transactions live as they are stored.
 
 ### Importing history from Monzo's export
 
@@ -302,9 +485,43 @@ secret
 Commands that act on one account (`balance`, `pots`, `transactions`, `pot-*`, `feed`, `db import`) accept
 `--account <id>` and default to your personal account; `webhooks` and `db sync` cover every account unless given `--account`, and `serve` always does. Run `npm run cli -- --help` for details.
 
+## Troubleshooting
+
+**`forbidden.insufficient_permissions` after logging in.** Open the Monzo app and approve access for your client.
+Monzo asks after every new login (Strong Customer Authentication). With a joint account it may ask separately for
+that account; until you approve, it shows a sync error and the other accounts carry on.
+
+**Monzo says the redirect URI is invalid, or the browser goes nowhere after the magic link.** `MONZO_REDIRECT_URI`
+must match the client's Redirect URL on developers.monzo.com character for character, including `http`/`https`,
+the port and any trailing slash. For `cli login` it must be on `localhost`; for **Connect Monzo** in the web
+interface it must be `PUBLIC_BASE_URL` + `/oauth/callback` (the Settings page tells you the exact value).
+
+**`cli login` fails with `EADDRINUSE`.** Something else is using port 8765. Stop it, or change the port in both
+`MONZO_REDIRECT_URI` and the client's Redirect URL.
+
+**Only 90 days of history.** Monzo only serves older transactions in the first 5 minutes after a login. Log in
+again, approve in the app, and run `npm run cli -- db sync --full` (or press **Import full history**) straight
+away, or [import the CSV export](#importing-history-from-monzos-export).
+
+**Logged out every ~6 hours.** Your client is not Confidential, so Monzo issues no refresh token. Create a new
+client with Confidentiality set to Confidential and update `MONZO_CLIENT_ID` and `MONZO_CLIENT_SECRET`.
+
+**Webhooks never arrive.** Check `npm run cli -- webhooks list` shows your current URL, that the URL is reachable
+from the internet (`curl https://<your-url>/healthz` should print `{"ok":true}`), and that `WEBHOOK_SECRET` hasn't changed
+since you registered. Transactions still arrive through the 15-minute sync in the meantime.
+
+**The deployment has no HTTPS certificate.** Caddy needs the domain's DNS to point at the server and ports 80 and
+443 open to the internet. `docker compose -f deploy/docker-compose.yml logs caddy` says what went wrong.
+
+**The web interface says it is disabled.** Set `WEB_PASSWORD` (and `DATABASE_URL` for the dashboard data) and
+restart `serve`.
+
 ## Development
 
 ```sh
+npm install
+docker compose up -d   # Postgres for the database tests (also creates the mymonzo_test database)
+npm run dev       # runs `serve` and restarts on changes
 npm test          # vitest, no network: the Monzo API is faked; database tests are skipped
 npm run test:db   # also runs the Postgres tests (TEST_DATABASE_URL, default: mymonzo_test on the compose DB;
                   # its public schema is wiped, so point it at a throwaway database)
@@ -327,6 +544,9 @@ deploy/         production Docker Compose stack with Caddy
 src/store/      token persistence
 src/cli.ts      command line entry point
 ```
+
+Contributions are welcome. Please open an issue to discuss larger changes first, and make sure
+`npm run typecheck` and `npm test` pass before sending a pull request.
 
 ## Notes on the Monzo API
 
