@@ -101,20 +101,19 @@ WHERE transactions.source = '${IMPORT_SOURCE}' AND transactions.raw IS DISTINCT 
 RETURNING (xmax = 0) AS inserted`;
 
 /**
- * Which account imported rows belong to (the export does not say): an explicit id, else the only
- * account in the database, else the caller's fallback (e.g. the API's default account).
+ * Which account imported rows belong to (the export does not say). An explicit id wins. Otherwise
+ * it must be unambiguous: the only account stored, or (with none stored) the only account the
+ * API lists. With a personal and a joint account the caller has to choose.
  */
-export async function resolveImportAccount(pool: Pool, explicit: string | undefined, fallback: () => Promise<string>): Promise<string> {
+export async function resolveImportAccount(pool: Pool, explicit: string | undefined, fromApi: () => Promise<string[]>): Promise<string> {
   if (explicit) return explicit;
   const { rows } = await pool.query<{ id: string }>("SELECT id FROM accounts WHERE NOT closed ORDER BY created");
-  if (rows.length === 1) return rows[0]!.id;
-  try {
-    return await fallback();
-  } catch {
-    throw new Error(
-      rows.length > 1
-        ? `Several accounts are stored (${rows.map((r) => r.id).join(", ")}): choose one with --account.`
-        : "Don't know which account this export belongs to. Connect Monzo first, or pass --account acc_...",
-    );
-  }
+  let ids = rows.map((r) => r.id);
+  if (ids.length === 0) ids = await fromApi().catch(() => []);
+  if (ids.length === 1) return ids[0]!;
+  throw new Error(
+    ids.length > 1
+      ? `You have several accounts (${ids.join(", ")}): choose which one this export is for.`
+      : "Don't know which account this export belongs to. Connect Monzo first, or pass --account acc_...",
+  );
 }

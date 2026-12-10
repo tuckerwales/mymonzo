@@ -18,7 +18,7 @@ import { SESSION_COOKIE, WebAuth } from "../src/web/auth.js";
 import { createMcpRoute } from "../src/web/mcpHttp.js";
 import { DashboardQueries, periodFor } from "../src/web/queries.js";
 import { createWebRoutes, filtersFromQuery } from "../src/web/routes.js";
-import { config, fakeFetch, route, tokens, transaction } from "./helpers.js";
+import { ACCOUNTS, config, fakeFetch, route, tokens, transaction } from "./helpers.js";
 
 describe("WebAuth", () => {
   const auth = new WebAuth({ password: "hunter2", secret: "k", secureCookies: true });
@@ -203,6 +203,32 @@ describe("web server", () => {
       while (!text.includes("tx_live")) text += new TextDecoder().decode((await reader.read()).value);
       expect(text).toContain("event: transaction");
       controller.abort();
+    });
+
+    it("shows accounts together or one at a time", async () => {
+      const repo = new TransactionRepository(pool!);
+      await pool!.query("TRUNCATE transactions, merchants, accounts, balance_snapshots, sync_state");
+      await repo.upsertAccount({ ...ACCOUNTS[2]!, id: "acc_1" });
+      await repo.upsertAccount({ ...ACCOUNTS[0]!, id: "acc_j" });
+      const today = new Date().toISOString();
+      await repo.upsertTransaction(transaction({ id: "tx_me", amount: -1000, created: today }), "sync");
+      await repo.upsertTransaction(transaction({ id: "tx_us", account_id: "acc_j", amount: -3000, created: today }), "sync");
+      await repo.recordBalance("acc_1", { balance: 100, total_balance: 100, spend_today: 0, currency: "GBP" });
+      await repo.recordBalance("acc_j", { balance: 900, total_balance: 1900, spend_today: 0, currency: "GBP" });
+      const { base, cookie } = await start({ db: true });
+      const get = async (path: string) => (await (await fetch(`${base}${path}`, { headers: { cookie } })).json()) as any;
+
+      expect((await get("/api/accounts")).accounts).toMatchObject([
+        { id: "acc_1", name: "Personal", transactions: 1 },
+        { id: "acc_j", name: "Joint", owners: "Alex & Sam", transactions: 1 },
+      ]);
+      const all = await get("/api/dashboard?range=7d");
+      expect(all.balance).toMatchObject({ balance: 1000, total_balance: 2000 });
+      expect(all.balances.map((b: any) => b.name)).toEqual(["Personal", "Joint"]);
+      expect(all.totals.spent).toBe(4000);
+      const joint = await get("/api/dashboard?range=7d&account=acc_j");
+      expect(joint).toMatchObject({ account_id: "acc_j", balance: { balance: 900 }, totals: { spent: 3000 } });
+      expect((await get("/api/transactions?account=acc_1")).rows.map((r: any) => [r.id, r.account_name])).toEqual([["tx_me", "Personal"]]);
     });
 
     it("imports a Monzo CSV export from an upload, with a dry run first", async () => {

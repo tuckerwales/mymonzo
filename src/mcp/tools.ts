@@ -61,7 +61,8 @@ export interface TransactionEvent {
 }
 
 const SEARCH_COLUMNS = `id, created, local_date, status, amount_major, currency, direction, counterparty_name,
-  category, notes, description, merchant_city, local_amount, local_currency, decline_reason, pot_name, account_id`;
+  category, notes, description, merchant_city, local_amount, local_currency, decline_reason, pot_name, account_id,
+  account_name, is_internal_transfer`;
 
 /**
  * Database operations exposed to agents. Everything runs in a READ ONLY transaction with a
@@ -184,7 +185,7 @@ export class AgentTools {
   async accountOverview(): Promise<Record<string, unknown>> {
     return this.readOnly(async (q) => {
       const [accounts, balances, pots, coverage, sync] = await Promise.all([
-        q("SELECT id, type, description, currency, closed FROM accounts ORDER BY created"),
+        q("SELECT id, type, name, owners, currency, closed FROM account_names ORDER BY CASE type WHEN 'uk_retail' THEN 0 WHEN 'uk_retail_joint' THEN 1 ELSE 2 END"),
         q("SELECT account_id, balance_major, total_balance_major, round(spend_today / 100.0, 2) AS spend_today_major, currency, taken_at FROM latest_balances"),
         q("SELECT account_id, name, round(balance / 100.0, 2) AS balance_major, round(goal_amount / 100.0, 2) AS goal_major, currency FROM pots WHERE NOT deleted ORDER BY balance DESC"),
         q(`SELECT account_id, count(*) AS transactions, min(created) AS earliest, max(created) AS latest,

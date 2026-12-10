@@ -1,5 +1,6 @@
 import type { Logger } from "../handlers/types.js";
 import type { MonzoClient } from "../monzo/client.js";
+import type { Account } from "../monzo/types.js";
 import type { TransactionRepository, UpsertOutcome } from "./repository.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -15,6 +16,8 @@ export interface SyncOptions {
   /** How far back each incremental sync re-reads, to pick up settlements and edits. */
   reconcileDays?: number;
   now?: Date;
+  /** The account object, if the caller already has it (saves an API call). */
+  account?: Account;
 }
 
 export interface SyncResult {
@@ -45,7 +48,7 @@ export async function syncAccount(
   accountId: string,
   opts: SyncOptions = {},
 ): Promise<SyncResult> {
-  const account = (await monzo.listAccounts()).find((a) => a.id === accountId);
+  const account = opts.account ?? (await monzo.listAccounts()).find((a) => a.id === accountId);
   if (account) await repo.upsertAccount(account);
 
   const since = opts.full
@@ -83,7 +86,8 @@ export class SyncScheduler {
     private readonly deps: {
       monzo: MonzoClient;
       repo: TransactionRepository;
-      accountId: () => Promise<string>;
+      /** The accounts to sync (personal, joint...). */
+      accounts: () => Promise<Account[]>;
       log: Logger;
       intervalMs: number;
       reconcileDays: number;
@@ -104,15 +108,25 @@ export class SyncScheduler {
    */
   runOnce(opts: { full?: boolean } = {}): Promise<void> {
     this.running ??= (async () => {
-      let accountId: string | undefined;
       try {
-        accountId = await this.deps.accountId();
-        const r = await syncAccount(this.deps.monzo, this.deps.repo, accountId, { reconcileDays: this.deps.reconcileDays, full: opts.full });
-        this.deps.log.info("database sync complete", { ...r });
+        const accounts = await this.deps.accounts();
+        // One account failing (e.g. a joint account awaiting approval) must not stop the others.
+        for (const account of accounts) {
+          try {
+            const r = await syncAccount(this.deps.monzo, this.deps.repo, account.id, {
+              reconcileDays: this.deps.reconcileDays,
+              full: opts.full,
+              account,
+            });
+            this.deps.log.info("database sync complete", { ...r });
+          } catch (err) {
+            const error = err instanceof Error ? err.message : String(err);
+            this.deps.log.error("database sync failed", { account: account.id, error });
+            await this.deps.repo.recordSync(account.id, { error }).catch(() => {});
+          }
+        }
       } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        this.deps.log.error("database sync failed", { error });
-        if (accountId) await this.deps.repo.recordSync(accountId, { error }).catch(() => {});
+        this.deps.log.error("database sync failed", { error: err instanceof Error ? err.message : String(err) });
       } finally {
         this.running = undefined;
       }

@@ -188,19 +188,39 @@ How it merges:
   sync replaces imported rows with the full API objects (merchant details, settlement time and so on).
 - Dates and times in the export are UK local time and are converted to UTC, summer time included. Imported
   transactions count as settled; the export has no settlement time.
-- The export doesn't say which account it is for: it goes to `--account`, `MONZO_ACCOUNT_ID`, the only account
-  in the database, or your default account from the API, in that order.
+- The export doesn't say which account it is for: it goes to `--account`, the only account in the database, or
+  your only account from the API. With a joint account as well, say which one with `--account`.
 - Pot transfers are linked to pots by name. Imports don't fire live notifications, so a big import doesn't
   flood open dashboards or listening agents.
 - Rows that can't be read (a bad date or amount) are listed and skipped; the rest still import.
+
+### Joint accounts
+
+Personal and joint accounts are both picked up automatically: sync, webhooks, the dashboard and the agent tools
+cover every open account of the types in `MONZO_ACCOUNT_TYPES` (default `uk_retail,uk_retail_joint`). To choose
+exactly, set `MONZO_ACCOUNT_IDS=acc_personal,acc_joint` (`npm run cli -- accounts` lists them; a `*` marks the
+ones in use). Monzo asks the other joint account holder nothing, but it may ask you to approve access for the joint
+account separately in the app; until then that account shows a sync error and the others carry on.
+
+- The web dashboard has an **All accounts / Personal / Joint** switcher. "All" shows a combined balance with the
+  split underneath, and labels each transaction and pot with its account.
+- Money moved between your own accounts (topping up the joint account from your personal one) shows up in both
+  accounts but is neither spending nor income: `is_internal_transfer` is true and `is_spend` false. It is detected
+  from the payee's account details, or failing that from a matching opposite payment in another of your accounts
+  within 10 minutes. Your partner paying the same amount in at the same time is not matched, because their payment
+  names their own account.
+- Webhooks are registered per account; `serve --register` and the Settings page do all of them.
+- Monzo's export covers one account, so with several accounts, pick which one it is for (`--account` on the CLI,
+  or the drop-down on the Settings page).
 
 ### Schema
 
 | Object | What it holds |
 | --- | --- |
-| `transactions_enriched` (view) | **Start here.** Transactions joined with merchant, account and pot; adds `amount_major` (pounds), `status` (pending / settled / declined), `direction`, `is_spend`, `is_pot_transfer`, `local_date` (UK date) |
+| `transactions_enriched` (view) | **Start here.** Transactions joined with merchant, account and pot; adds `amount_major` (pounds), `status` (pending / settled / declined), `direction`, `is_spend`, `is_pot_transfer`, `is_internal_transfer`, `account_name` (Personal / Joint), `local_date` (UK date) |
 | `transactions` | One row per Monzo transaction; `raw` keeps the full API object |
 | `merchants`, `accounts`, `pots` | Reference data, refreshed on every sync |
+| `account_names` (view) | Readable account names (Personal, Joint) and the joint account's owners |
 | `balance_snapshots`, `latest_balances` (view) | Balance over time, recorded after each transaction and sync |
 | `daily_spending`, `monthly_category_spending` (views) | Ready-made spending rollups in pounds |
 | `sync_state` | When each account last synced, and the last error |
@@ -279,7 +299,8 @@ serve [--register]
 secret
 ```
 
-All commands accept `--account <id>`. Run `npm run cli -- --help` for details.
+Commands that act on one account (`balance`, `pots`, `transactions`, `pot-*`, `feed`, `db import`) accept
+`--account <id>` and default to your personal account; `webhooks` and `db sync` cover every account unless given `--account`, and `serve` always does. Run `npm run cli -- --help` for details.
 
 ## Development
 

@@ -8,6 +8,7 @@ import type { SyncScheduler } from "../db/sync.js";
 import type { Logger } from "../handlers/types.js";
 import type { MonzoClient } from "../monzo/client.js";
 import { MonzoApiError, NotAuthenticatedError } from "../monzo/errors.js";
+import { accountLabel, ensureWebhooks, resolveAccounts } from "../monzo/accounts.js";
 import { buildAuthorizationUrl, exchangeAuthorizationCode, generateState } from "../monzo/oauth.js";
 import type { SearchFilters } from "../mcp/tools.js";
 import { importMonzoExport, resolveImportAccount } from "../import/importer.js";
@@ -123,6 +124,7 @@ export function filtersFromQuery(params: URLSearchParams): SearchFilters {
     direction: direction === "in" || direction === "out" ? direction : undefined,
     status: status === "pending" || status === "settled" || status === "declined" ? status : undefined,
     include_pot_transfers: params.get("pots") !== "0",
+    account_id: str(params.get("account")),
     limit: num(params.get("limit")),
     offset: num(params.get("offset")),
   };
@@ -136,10 +138,8 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
     const tokens = await deps.tokenStore.load();
     if (!tokens) return { state: "not_connected" as const };
     try {
-      const account = config.accountId
-        ? (await monzo.listAccounts()).find((a) => a.id === config.accountId)
-        : await monzo.getDefaultAccount();
-      return { state: "connected" as const, user_id: tokens.user_id, account: account ? { id: account.id, description: account.description, type: account.type } : null };
+      const accounts = (await resolveAccounts(monzo, config)).map((a) => ({ id: a.id, type: a.type, name: accountLabel(a) }));
+      return { state: "connected" as const, user_id: tokens.user_id, accounts };
     } catch (err) {
       if (err instanceof MonzoApiError && err.needsAppApproval) return { state: "needs_approval" as const };
       if (err instanceof NotAuthenticatedError || (err instanceof MonzoApiError && err.isUnauthorized)) return { state: "expired" as const };
@@ -147,9 +147,6 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
     }
   }
 
-  async function accountId() {
-    return config.accountId ?? (await monzo.getDefaultAccount()).id;
-  }
 
   function expectedWebhookUrl(): string | null {
     try {
@@ -273,17 +270,19 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
     // ---- API ------------------------------------------------------------------
     if (pathname === "/api/status" && method === "GET") {
       const monzoState = await monzoStatus();
-      let webhooks: Array<{ id: string; url: string }> = [];
-      if (monzoState.state === "connected" && monzoState.account) {
-        webhooks = await monzo.listWebhooks(monzoState.account.id).catch(() => []);
-      }
       const expectedHook = expectedWebhookUrl();
+      const hookAccounts = monzoState.state === "connected"
+        ? await Promise.all(monzoState.accounts.map(async (a) => {
+          const hooks = await monzo.listWebhooks(a.id).catch(() => null);
+          return { id: a.id, name: a.name, registered: Boolean(expectedHook && hooks?.some((w) => w.url === expectedHook)), error: hooks === null };
+        }))
+        : [];
       json(res, 200, {
         monzo: monzoState,
         webhook: {
           expected_url_set: Boolean(expectedHook),
-          registered: Boolean(expectedHook && webhooks.some((w) => w.url === expectedHook)),
-          count: webhooks.length,
+          registered: hookAccounts.length > 0 && hookAccounts.every((a) => a.registered),
+          accounts: hookAccounts,
         },
         oauth: {
           redirect_uri: config.oauth.redirectUri,
@@ -300,8 +299,9 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
     if (pathname === "/api/webhook" && method === "POST") {
       const hookUrl = expectedWebhookUrl();
       if (!hookUrl) return json(res, 400, { error: "Set PUBLIC_BASE_URL and WEBHOOK_SECRET first." }), true;
-      const { created } = await monzo.ensureWebhook(await accountId(), hookUrl);
-      json(res, 200, { ok: true, created });
+      const accounts = await resolveAccounts(monzo, config);
+      const results = await ensureWebhooks(monzo, accounts.map((a) => a.id), hookUrl);
+      json(res, 200, { ok: true, results });
       return true;
     }
 
@@ -318,7 +318,9 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
     if (pathname === "/api/import" && method === "POST") {
       if (!deps.pool) return json(res, 503, { error: "Imports need the database." }), true;
       const csv = await readBody(req, 64 * 1024 * 1024);
-      const target = await resolveImportAccount(deps.pool, url.searchParams.get("account") ?? config.accountId, accountId);
+      const requested = url.searchParams.get("account") || undefined;
+      if (requested && !/^acc_[A-Za-z0-9]+$/.test(requested)) return json(res, 400, { error: "Invalid account id" }), true;
+      const target = await resolveImportAccount(deps.pool, requested, async () => (await resolveAccounts(monzo, config)).map((a) => a.id));
       const summary = await importMonzoExport(deps.pool, csv, target, { dryRun: url.searchParams.get("dry_run") === "1" });
       log.info("imported Monzo export", { ...summary, errors: summary.errors.length });
       json(res, 200, { ...summary, errors: summary.errors.slice(0, 50), error_count: summary.errors.length });
@@ -327,7 +329,7 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
     if (pathname === "/api/dashboard" && method === "GET") {
       const r = url.searchParams.get("range") ?? "30d";
       const range = (r in RANGES ? r : "30d") as RangeKey;
-      json(res, 200, await queries.dashboard(range));
+      json(res, 200, await queries.dashboard(range, url.searchParams.get("account") || undefined));
       return true;
     }
     if (pathname === "/api/transactions" && method === "GET") {
@@ -338,6 +340,10 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
     if (txMatch && method === "GET") {
       const tx = await queries.transaction(txMatch[1]!);
       json(res, tx ? 200 : 404, tx ?? { error: "Not found" });
+      return true;
+    }
+    if (pathname === "/api/accounts" && method === "GET") {
+      json(res, 200, { accounts: await queries.accounts() });
       return true;
     }
     if (pathname === "/api/categories" && method === "GET") {

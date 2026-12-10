@@ -141,11 +141,56 @@ function niceStep(max, count = 4) {
   return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * pow;
 }
 
+/** "Joint (Sam & Alex)" -> "Joint", for compact labels. */
+function shortAccountName(name) {
+  return (name || "Account").replace(/\s*\(.*\)\s*$/, "");
+}
+function accountName(id) {
+  return state.accounts.find((a) => a.id === id)?.name ?? id;
+}
+function multiAccount() {
+  return state.accounts.length > 1;
+}
+async function loadAccounts() {
+  if (!state.session?.database) return;
+  try {
+    state.accounts = (await api("/api/accounts")).accounts.map((a) => ({
+      ...a,
+      name: a.type === "uk_retail_joint" && a.owners ? `${a.name} (${a.owners})` : a.name,
+    }));
+  } catch {
+    state.accounts = [];
+  }
+  if (state.account && !state.accounts.some((a) => a.id === state.account)) setAccount("");
+}
+function setAccount(id) {
+  state.account = id;
+  if (id) localStorage.setItem("mm.account", id);
+  else localStorage.removeItem("mm.account");
+}
+/** All / Personal / Joint switcher. Renders nothing with a single account. */
+function accountPicker(onChange) {
+  if (!multiAccount()) return null;
+  const options = [["", "All accounts"], ...state.accounts.map((a) => [a.id, shortAccountName(a.name)])];
+  return h("div", { class: "segmented", role: "group", "aria-label": "Account" },
+    options.map(([id, label]) => h("button", {
+      type: "button", "aria-pressed": String(state.account === id), text: label,
+      title: id ? accountName(id) : "Every account combined",
+      onClick: (e) => {
+        setAccount(id);
+        for (const b of e.target.parentElement.children) b.setAttribute("aria-pressed", String(b === e.target));
+        onChange();
+      },
+    })));
+}
+
 // ---------------------------------------------------------------- state & shell
 
 const state = {
   session: null,
   range: localStorage.getItem("mm.range") || "30d",
+  accounts: [], // [{ id, type, name, owners }] from /api/accounts
+  account: localStorage.getItem("mm.account") || "", // "" = all accounts
   events: null,
   live: false,
   view: null, // { refresh(), dispose() }
@@ -275,7 +320,8 @@ function txRow(tx, { showDate = false } = {}) {
   const meta = [];
   if (showDate) meta.push(dayLabel(tx.local_date));
   meta.push(timeFmt.format(new Date(tx.created)));
-  meta.push(tx.is_pot_transfer && tx.pot_name ? `Pot: ${tx.pot_name}` : categoryLabel(tx.category));
+  meta.push(tx.is_pot_transfer && tx.pot_name ? `Pot: ${tx.pot_name}` : tx.is_internal_transfer ? "Between your accounts" : categoryLabel(tx.category));
+  if (multiAccount() && !state.account && tx.account_name) meta.push(shortAccountName(tx.account_name));
   if (tx.notes) meta.push(tx.notes);
   const foreign = tx.local_currency && tx.local_currency !== tx.currency && tx.local_amount
     ? h("span", { class: "muted", text: money(Math.abs(tx.local_amount), tx.local_currency) })
@@ -416,6 +462,8 @@ function overviewView() {
   const content = h("div", {});
   const head = h("div", { class: "page-head" },
     h("h1", { text: "Overview" }),
+    h("div", { class: "page-controls" },
+    accountPicker(() => load()),
     h("div", { class: "segmented", role: "group", "aria-label": "Period" },
       Object.entries(RANGE_LABELS).map(([key, label]) =>
         h("button", {
@@ -426,7 +474,7 @@ function overviewView() {
             for (const b of e.target.parentElement.children) b.setAttribute("aria-pressed", String(b === e.target));
             load();
           },
-        }))));
+        })))));
   const body = h("div", { class: "stack" }, h("p", { class: "muted", text: "Loading…" }));
   content.append(head, body);
 
@@ -435,7 +483,7 @@ function overviewView() {
     body.style.opacity = "0.5";
     let d;
     try {
-      d = await api(`/api/dashboard?range=${state.range}`);
+      d = await api(`/api/dashboard?range=${state.range}${state.account ? `&account=${encodeURIComponent(state.account)}` : ""}`);
     } catch (err) {
       if (err.status !== 401) body.replaceChildren(h("div", { class: "banner warn", text: err.message }));
       return;
@@ -466,10 +514,15 @@ function renderOverview(d) {
       ` vs previous ${label}`);
   }
   const b = d.balance;
+  const split = d.balances.length > 1
+    ? h("div", { class: "stat-meta" }, d.balances.map((x, i) => [i ? " · " : "", `${shortAccountName(x.name)} ${money(x.balance, x.currency)}`]))
+    : null;
+  const balanceLabel = d.account_id ? `${shortAccountName(accountName(d.account_id))} balance` : d.balances.length > 1 ? "Combined balance" : "Balance";
   out.push(h("section", { class: "grid grid-hero" },
     h("div", { class: "card hero" },
-      h("div", { class: "stat-label", text: "Balance" }),
+      h("div", { class: "stat-label", text: balanceLabel }),
       h("div", { class: "stat-value", text: b ? money(b.balance, b.currency) : "–" }),
+      split,
       h("div", { class: "stat-meta", text: b ? `${money(b.total_balance, b.currency)} with pots · ${money(Math.abs(b.spend_today), b.currency)} spent today` : "No balance recorded yet" })),
     h("div", { class: "card" },
       h("div", { class: "stat-label", text: `Spent, last ${label}` }),
@@ -478,7 +531,7 @@ function renderOverview(d) {
     h("div", { class: "card" },
       h("div", { class: "stat-label", text: `Money in, last ${label}` }),
       h("div", { class: "stat-value", text: money(t.income) }),
-      h("div", { class: "stat-meta", text: "Excludes pot transfers" })),
+      h("div", { class: "stat-meta", text: multiAccount() ? "Excludes pots and moves between your accounts" : "Excludes pot transfers" })),
     h("div", { class: "card" },
       h("div", { class: "stat-label", text: "Payments" }),
       h("div", { class: "stat-value", text: t.spend_count.toLocaleString("en-GB") }),
@@ -491,7 +544,7 @@ function renderOverview(d) {
   out.push(h("section", { class: "grid grid-main" },
     h("div", { class: "card" },
       h("div", { class: "card-head" }, h("h2", { text: `Spending per ${d.period.granularity}` }), chart.toggle),
-      h("p", { class: "sub", text: `Last ${label}. Card payments and transfers out; excludes declines and pots.` }),
+      h("p", { class: "sub", text: `Last ${label}. Card payments and transfers out; excludes declines, pots${multiAccount() ? " and moves between your accounts" : ""}.` }),
       chart.el),
     h("div", { class: "card" },
       h("h2", { text: "By category" }),
@@ -516,7 +569,9 @@ function renderOverview(d) {
           h("div", { class: "stack" }, d.pots.map((p) => {
             const pct = p.goal_amount ? Math.min(100, (p.balance / p.goal_amount) * 100) : null;
             return h("div", { class: "pot" },
-              h("div", { class: "pot-head" }, h("span", { text: p.name }), h("span", { class: "tabular", text: money(p.balance, p.currency) })),
+              h("div", { class: "pot-head" },
+                h("span", {}, p.name, multiAccount() && !d.account_id && p.account_name ? h("span", { class: "muted small", text: ` · ${shortAccountName(p.account_name)}` }) : null),
+                h("span", { class: "tabular", text: money(p.balance, p.currency) })),
               pct !== null
                 ? [h("div", { class: "meter", role: "meter", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(pct), "aria-label": `${p.name} goal progress` }, h("div", { style: { width: `${pct}%` } })),
                   h("div", { class: "muted small", text: `${Math.round(pct)}% of ${money(p.goal_amount, p.currency)}` })]
@@ -551,7 +606,7 @@ function transactionsView() {
   }).catch(() => {});
 
   const el = h("div", {},
-    h("div", { class: "page-head" }, h("h1", { text: "Transactions" })),
+    h("div", { class: "page-head" }, h("h1", { text: "Transactions" }), accountPicker(() => load())),
     h("div", { class: "filters" },
       search,
       categorySelect,
@@ -563,6 +618,7 @@ function transactionsView() {
   function query(offset) {
     const p = new URLSearchParams();
     for (const [k, v] of Object.entries(f)) if (v) p.set(k, v);
+    if (state.account) p.set("account", state.account);
     // Date inputs are UK dates; "to" is inclusive in the UI.
     if (f.from) p.set("from", `${f.from}T00:00:00Z`);
     if (f.to) {
@@ -664,10 +720,11 @@ async function openDrawer(id) {
       field("Description", tx.description),
       field("Foreign amount", tx.local_currency && tx.local_currency !== tx.currency ? money(Math.abs(tx.local_amount), tx.local_currency) : null),
       field("Pot", tx.pot_name),
+      field("Transfer", tx.is_internal_transfer ? "Between your accounts (not counted as spending or income)" : null),
       field("Declined", tx.decline_reason ? categoryLabel(tx.decline_reason.toLowerCase()) : null),
       field("Location", location),
       field("Online", tx.merchant_online === true ? "Yes" : null),
-      field("Account", tx.account_description),
+      field("Account", tx.account_name ?? tx.account_description),
       field("Type", exported?.Type),
       field("Received via", { webhook: "Real-time webhook", sync: "API sync", import: "Spreadsheet import" }[tx.source] ?? tx.source),
       field("First seen", dateTimeFmt.format(new Date(tx.first_seen_at))),
@@ -732,7 +789,9 @@ function settingsView() {
       h("h2", { text: "Monzo" }),
       h("p", { class: "sub", text: "Access to your account through the Monzo developer API." }),
       h("div", { class: `status ${statusText[0]}`, text: statusText[1] }),
-      m.account ? h("p", { class: "small muted", text: `${m.account.description} (${m.account.id})` }) : null,
+      m.accounts?.length
+        ? h("ul", { class: "small muted plain-list" }, m.accounts.map((a) => h("li", {}, a.name, " ", h("code", { text: a.id }))))
+        : null,
       m.state === "needs_approval" ? h("p", { class: "small", text: "Monzo asks you to confirm new connections in its app (Strong Customer Authentication). Approve it there, then check again." }) : null,
       m.error ? h("p", { class: "small muted", text: m.error }) : null,
       !st.oauth.ready
@@ -744,19 +803,34 @@ function settingsView() {
     const webhookCard = h("div", { class: "card" },
       h("h2", { text: "Real-time updates" }),
       h("p", { class: "sub", text: "Monzo calls this server the moment a transaction happens." }),
-      h("div", { class: `status ${st.webhook.registered ? "good" : "warning"}`, text: st.webhook.registered ? "Webhook registered" : "Webhook not registered" }),
+      h("div", { class: `status ${st.webhook.registered ? "good" : "warning"}`, text: st.webhook.registered ? (st.webhook.accounts.length > 1 ? "Webhooks registered" : "Webhook registered") : "Webhook not registered" }),
+      st.webhook.accounts.length > 1
+        ? h("ul", { class: "small muted plain-list" }, st.webhook.accounts.map((a) =>
+          h("li", { text: `${a.name}: ${a.error ? `error (${a.error})` : a.registered ? "registered" : "not registered"}` })))
+        : null,
       !st.webhook.expected_url_set ? h("p", { class: "small", text: "Set PUBLIC_BASE_URL and WEBHOOK_SECRET on the server first." }) : null,
       st.webhook.expected_url_set && m.state !== "connected" ? h("p", { class: "small muted", text: "Connect Monzo first, then register the webhook here." }) : null,
       h("div", { class: "setting-actions" },
         m.state === "connected" && st.webhook.expected_url_set
           ? action(st.webhook.registered ? "Re-register" : "Register webhook", async () => {
-            await api("/api/webhook", { method: "POST" });
-            toast("Webhook registered.");
+            const r = await api("/api/webhook", { method: "POST" });
+            toast(r.results?.length > 1 ? `Webhooks registered for ${r.results.length} accounts.` : "Webhook registered.");
             await load();
           }, st.webhook.registered ? "btn" : "btn primary")
           : null));
 
-    const sync = st.sync[0];
+    const sync = st.sync.length
+      ? {
+        last_sync_at: st.sync.map((r) => r.last_sync_at).filter(Boolean).sort()[0] ?? null,
+        last_error: st.sync.find((r) => r.last_error)?.last_error ?? null,
+        transactions: st.sync.reduce((a, r) => a + r.transactions, 0),
+        earliest: st.sync.map((r) => r.earliest).filter(Boolean).sort()[0] ?? null,
+      }
+      : null;
+    const syncFailure = (r) => {
+      const failed = r.sync.filter((x) => x.last_error);
+      return failed.length ? failed.map((x) => `${shortAccountName(x.name ?? x.account_id)}: ${x.last_error}`).join("; ") : null;
+    };
     const dataCard = h("div", { class: "card" },
       h("h2", { text: "Transactions database" }),
       st.database
@@ -768,17 +842,25 @@ function settingsView() {
             ? h("div", { class: "status critical", text: "Last sync failed" })
             : h("div", { class: `status ${sync ? "good" : ""}`, text: sync ? `Synced ${relativeTime(sync.last_sync_at)}` : "Never synced" }),
           sync ? h("p", { class: "small muted", text: `${sync.transactions.toLocaleString("en-GB")} transactions stored${sync.earliest ? `, since ${dateYearFmt.format(new Date(sync.earliest))}` : ""}.` }) : null,
-          sync?.last_error ? h("p", { class: "small", text: sync.last_error }) : null,
+          st.sync.length > 1
+            ? h("ul", { class: "small muted plain-list" }, st.sync.map((r) =>
+              h("li", { text: `${r.name ?? r.account_id}: ${r.transactions.toLocaleString("en-GB")} transactions, ${r.last_error ? "last sync failed" : `synced ${relativeTime(r.last_sync_at)}`}` })))
+            : null,
+          sync?.last_error ? h("p", { class: "small", text: syncFailure(st) }) : null,
           h("div", { class: "setting-actions" },
             action("Sync now", async () => {
               const r = await api("/api/sync", { method: "POST" });
-              toast(r.sync[0]?.last_error ? `Sync failed: ${r.sync[0].last_error}` : "Sync finished.");
+              const failed = syncFailure(r);
+              toast(failed ? `Sync failed: ${failed}` : "Sync finished.");
+              await loadAccounts();
               await load();
             }, m.state === "connected" && !sync ? "btn primary" : "btn"),
             params.get("connected") && m.state === "connected"
               ? action("Import full history", async () => {
                 const r = await api("/api/sync", { method: "POST", body: { full: true } });
-                toast(r.sync[0]?.last_error ? `Import failed: ${r.sync[0].last_error}` : "History imported.");
+                const failed = syncFailure(r);
+                toast(failed ? `Import failed: ${failed}` : "History imported.");
+                await loadAccounts();
                 await load();
               })
               : null),
@@ -809,8 +891,11 @@ function settingsView() {
   return { el, init: load, refresh: () => {} };
 }
 
-async function uploadExport(text, dryRun) {
-  const res = await fetch(`/api/import${dryRun ? "?dry_run=1" : ""}`, {
+async function uploadExport(text, dryRun, account) {
+  const p = new URLSearchParams();
+  if (dryRun) p.set("dry_run", "1");
+  if (account) p.set("account", account);
+  const res = await fetch(`/api/import${p.size ? `?${p}` : ""}`, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "text/csv" },
@@ -830,6 +915,13 @@ function importCard() {
   const result = h("div", {});
   const input = h("input", { type: "file", accept: ".csv,text/csv", class: "small", "aria-label": "Monzo CSV export" });
   let text = null;
+  // Monzo exports one sheet per account, so with several accounts ask which one this is.
+  const accountSelect = multiAccount()
+    ? h("select", { class: "select", "aria-label": "Account this export is for", onChange: () => { if (text) preview(); } },
+      h("option", { value: "", text: "Which account is this export for?" }),
+      state.accounts.map((a) => h("option", { value: a.id, text: a.name })))
+    : null;
+  const chosenAccount = () => accountSelect?.value || undefined;
 
   const describe = (r) => {
     const range = r.earliest ? `${dateYearFmt.format(new Date(r.earliest))} to ${dateYearFmt.format(new Date(r.latest))}` : "no dates";
@@ -844,17 +936,26 @@ function importCard() {
   input.addEventListener("change", async () => {
     const file = input.files?.[0];
     if (!file) return;
+    text = await file.text();
+    preview();
+  });
+
+  async function preview() {
+    if (accountSelect && !accountSelect.value) {
+      result.replaceChildren(h("p", { class: "small", text: "Choose which account this export is for." }));
+      return;
+    }
+    const account = chosenAccount();
     result.replaceChildren(h("p", { class: "small muted", text: "Reading…" }));
     try {
-      text = await file.text();
-      const preview = await uploadExport(text, true);
+      const preview = await uploadExport(text, true, account);
       const go = h("button", { class: "btn primary", type: "button", text: preview.inserted + preview.updated ? "Import" : "Nothing new to import" });
       go.disabled = preview.inserted + preview.updated === 0;
       go.addEventListener("click", async () => {
         go.disabled = true;
         go.textContent = "Importing…";
         try {
-          const done = await uploadExport(text, false);
+          const done = await uploadExport(text, false, account);
           result.replaceChildren(
             h("div", { class: "status good", text: "Imported" }),
             h("p", { class: "small", text: describe(done) }),
@@ -867,13 +968,13 @@ function importCard() {
         }
       });
       result.replaceChildren(
-        h("p", { class: "small", text: `Ready to import into ${preview.accountId}: ${describe(preview)}` }),
+        h("p", { class: "small", text: `Ready to import into ${accountName(preview.accountId)}: ${describe(preview)}` }),
         errorsList(preview),
         h("div", { class: "setting-actions" }, go));
     } catch (err) {
       if (err.status !== 401) result.replaceChildren(h("p", { class: "small error-text", text: err.message }));
     }
-  });
+  }
 
   return h("div", { class: "card" },
     h("h2", { text: "Import history" }),
@@ -881,6 +982,7 @@ function importCard() {
     h("ol", { class: "small muted", style: { paddingLeft: "18px", margin: "0 0 12px" } },
       h("li", { text: "Open your Monzo auto-export sheet in Google Sheets and select the transactions tab, then File, Download, Comma-separated values (.csv). Or export a CSV from the Monzo app." }),
       h("li", { text: "Choose the file below. You'll see what it contains before anything is saved." })),
+    accountSelect ? h("div", { style: { marginBottom: "10px" } }, accountSelect) : null,
     input,
     result,
     h("p", { class: "small muted", text: "Safe to repeat: transactions are matched by their Monzo ID, and data from the API is never overwritten." }));
@@ -913,6 +1015,7 @@ async function boot() {
   if (!state.session.enabled) return renderDisabled();
   if (!state.session.authenticated) return renderLogin();
   connectEvents();
+  await loadAccounts();
   render();
 }
 

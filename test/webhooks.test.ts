@@ -49,9 +49,9 @@ describe("WebhookDispatcher", () => {
     expect(seen).toEqual(["tx_1"]);
   });
 
-  it("ignores events for other accounts when MONZO_ACCOUNT_ID is set", async () => {
+  it("ignores events for accounts outside MONZO_ACCOUNT_IDS", async () => {
     const seen: string[] = [];
-    const d = new WebhookDispatcher(ctxWith(fakeFetch([]).fetch, { accountId: "acc_mine" })).onTransaction({
+    const d = new WebhookDispatcher(ctxWith(fakeFetch([]).fetch, { accountIds: ["acc_mine", "acc_joint"] })).onTransaction({
       name: "x",
       handle: (tx) => void seen.push(tx.id),
     });
