@@ -647,7 +647,8 @@ async function openDrawer(id) {
   }
   const field = (label, value) => (value === null || value === undefined || value === "" ? null : [h("dt", { text: label }), h("dd", {}, value)]);
   const addr = tx.merchant_address;
-  const location = addr ? [addr.address, addr.city, addr.postcode].filter(Boolean).join(", ") : null;
+  const exported = tx.raw?.format === "monzo_export" ? tx.raw.row ?? {} : null;
+  const location = addr ? [addr.address, addr.city, addr.postcode].filter(Boolean).join(", ") : exported?.Address || null;
   panel.replaceChildren(
     h("div", { class: "drawer-head" },
       avatar(tx),
@@ -667,10 +668,11 @@ async function openDrawer(id) {
       field("Location", location),
       field("Online", tx.merchant_online === true ? "Yes" : null),
       field("Account", tx.account_description),
-      field("Received via", tx.source === "webhook" ? "Real-time webhook" : "API sync"),
+      field("Type", exported?.Type),
+      field("Received via", { webhook: "Real-time webhook", sync: "API sync", import: "Spreadsheet import" }[tx.source] ?? tx.source),
       field("First seen", dateTimeFmt.format(new Date(tx.first_seen_at))),
       field("ID", h("code", { text: tx.id }))),
-    h("details", { class: "raw" }, h("summary", { text: "Raw data from Monzo" }), h("pre", { text: JSON.stringify(tx.raw, null, 2) })));
+    h("details", { class: "raw" }, h("summary", { text: exported ? "Row from the Monzo export" : "Raw data from Monzo" }), h("pre", { text: JSON.stringify(tx.raw, null, 2) })));
 }
 function closeDrawer() {
   document.getElementById("scrim")?.remove();
@@ -801,10 +803,87 @@ function settingsView() {
           h("p", { class: "small" }, "Set ", h("code", { text: "AGENT_API_TOKEN" }), " on the server (a long random string) to enable ", h("code", { text: "/mcp" }), "."),
         ]);
 
-    body.replaceChildren(monzoCard, webhookCard, dataCard, agentCard);
+    body.replaceChildren(monzoCard, webhookCard, dataCard, st.database ? importCard() : null, agentCard);
   }
 
   return { el, init: load, refresh: () => {} };
+}
+
+async function uploadExport(text, dryRun) {
+  const res = await fetch(`/api/import${dryRun ? "?dry_run=1" : ""}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "text/csv" },
+    body: text,
+  });
+  const data = await res.json().catch(() => null);
+  if (res.status === 401) {
+    renderLogin();
+    throw new HttpError(401, "Not logged in");
+  }
+  if (!res.ok) throw new HttpError(res.status, data?.error ?? `Import failed (${res.status})`);
+  return data;
+}
+
+/** Import history from Monzo's CSV export: pick a file, preview (dry run), then import. */
+function importCard() {
+  const result = h("div", {});
+  const input = h("input", { type: "file", accept: ".csv,text/csv", class: "small", "aria-label": "Monzo CSV export" });
+  let text = null;
+
+  const describe = (r) => {
+    const range = r.earliest ? `${dateYearFmt.format(new Date(r.earliest))} to ${dateYearFmt.format(new Date(r.latest))}` : "no dates";
+    return `${r.rows.toLocaleString("en-GB")} transactions, ${range}. ${r.inserted.toLocaleString("en-GB")} new, ${r.updated.toLocaleString("en-GB")} updated, ${r.unchanged.toLocaleString("en-GB")} already stored.`;
+  };
+  const errorsList = (r) => r.error_count
+    ? h("details", { class: "raw" },
+      h("summary", { text: `${r.error_count} row${r.error_count === 1 ? "" : "s"} could not be read` }),
+      h("ul", { class: "small" }, r.errors.map((e) => h("li", { text: `Line ${e.line}: ${e.message}` }))))
+    : null;
+
+  input.addEventListener("change", async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    result.replaceChildren(h("p", { class: "small muted", text: "Reading…" }));
+    try {
+      text = await file.text();
+      const preview = await uploadExport(text, true);
+      const go = h("button", { class: "btn primary", type: "button", text: preview.inserted + preview.updated ? "Import" : "Nothing new to import" });
+      go.disabled = preview.inserted + preview.updated === 0;
+      go.addEventListener("click", async () => {
+        go.disabled = true;
+        go.textContent = "Importing…";
+        try {
+          const done = await uploadExport(text, false);
+          result.replaceChildren(
+            h("div", { class: "status good", text: "Imported" }),
+            h("p", { class: "small", text: describe(done) }),
+            errorsList(done));
+          toast("History imported.");
+        } catch (err) {
+          go.disabled = false;
+          go.textContent = "Import";
+          if (err.status !== 401) toast(err.message);
+        }
+      });
+      result.replaceChildren(
+        h("p", { class: "small", text: `Ready to import into ${preview.accountId}: ${describe(preview)}` }),
+        errorsList(preview),
+        h("div", { class: "setting-actions" }, go));
+    } catch (err) {
+      if (err.status !== 401) result.replaceChildren(h("p", { class: "small error-text", text: err.message }));
+    }
+  });
+
+  return h("div", { class: "card" },
+    h("h2", { text: "Import history" }),
+    h("p", { class: "sub", text: "Load older transactions from Monzo's export. The API only returns the last 90 days." }),
+    h("ol", { class: "small muted", style: { paddingLeft: "18px", margin: "0 0 12px" } },
+      h("li", { text: "Open your Monzo auto-export sheet in Google Sheets and select the transactions tab, then File, Download, Comma-separated values (.csv). Or export a CSV from the Monzo app." }),
+      h("li", { text: "Choose the file below. You'll see what it contains before anything is saved." })),
+    input,
+    result,
+    h("p", { class: "small muted", text: "Safe to repeat: transactions are matched by their Monzo ID, and data from the API is never overwritten." }));
 }
 
 // ---------------------------------------------------------------- router & boot

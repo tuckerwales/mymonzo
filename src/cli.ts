@@ -7,6 +7,8 @@ import { TRANSACTIONS_CHANNEL, migrate } from "./db/migrations.js";
 import { createPool } from "./db/pool.js";
 import { TransactionRepository } from "./db/repository.js";
 import { syncAccount } from "./db/sync.js";
+import { importMonzoExport, resolveImportAccount } from "./import/importer.js";
+import { readFile } from "node:fs/promises";
 import { consoleLogger } from "./logger.js";
 import { interactiveLogin } from "./login.js";
 import { formatMoney, parseMajorUnits } from "./money.js";
@@ -49,6 +51,10 @@ Database (needs DATABASE_URL)
                                 Pull transactions, pots and balance from the API into Postgres.
                                 Default: the last 89 days on first run, then a 14 day re-read.
                                 --full fetches all history (only within 5 minutes of login)
+  db import <file.csv> [--dry-run]
+                                Import a Monzo CSV export (the auto-export Google Sheet's
+                                transactions tab downloaded as CSV, or the app's CSV export).
+                                Fills in history older than the API's 90 days
   db watch                      Print transactions as they are stored, in real time
   db status                     Show what is stored and when it was last synced
 
@@ -83,6 +89,7 @@ async function main(argv: string[]): Promise<void> {
       "body-color": { type: "string" },
       register: { type: "boolean" },
       full: { type: "boolean" },
+      "dry-run": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -254,6 +261,18 @@ async function main(argv: string[]): Promise<void> {
             console.log(`Synced ${r.accountId} since ${r.since ?? "the beginning"}: ${r.fetched} fetched, ${r.inserted} new, ${r.updated} changed.`);
             return;
           }
+          case "import": {
+            const file = args[1];
+            if (!file) throw new Error("Usage: db import <file.csv> [--account acc_...] [--dry-run]");
+            await migrate(pool);
+            const accountId = await resolveImportAccount(pool, values.account ?? config.accountId, async () => (await monzo.getDefaultAccount()).id);
+            const r = await importMonzoExport(pool, await readFile(file, "utf8"), accountId, { dryRun: values["dry-run"] });
+            const range = r.earliest ? ` from ${r.earliest.slice(0, 10)} to ${r.latest!.slice(0, 10)}` : "";
+            console.log(`${r.dryRun ? "Dry run: would import" : "Imported"} ${r.rows} transactions into ${r.accountId}${range}: ${r.inserted} new, ${r.updated} updated, ${r.unchanged} already up to date.`);
+            for (const e of r.errors.slice(0, 20)) console.log(`  line ${e.line}: ${e.message}`);
+            if (r.errors.length > 20) console.log(`  ...and ${r.errors.length - 20} more rows that could not be read.`);
+            return;
+          }
           case "status": {
             const { rows } = await pool.query(`
               SELECT t.account_id, count(*)::int AS n, min(t.created) AS earliest, max(t.created) AS latest,
@@ -280,7 +299,7 @@ async function main(argv: string[]): Promise<void> {
             return;
           }
           default:
-            throw new Error("Usage: db migrate | sync | watch | status");
+            throw new Error("Usage: db migrate | sync | import <file> | watch | status");
         }
       } finally {
         if (sub !== "watch") await pool.end();

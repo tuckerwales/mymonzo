@@ -223,6 +223,77 @@ ORDER BY account_id, taken_at DESC;
 COMMENT ON VIEW latest_balances IS 'Most recent known balance per account.';
 `,
   },
+  {
+    id: 2,
+    name: "spreadsheet import",
+    sql: `
+-- Bulk imports of history should not wake every live listener once per row.
+CREATE OR REPLACE FUNCTION notify_transaction_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.source = 'import' THEN
+    RETURN NEW;
+  END IF;
+  PERFORM pg_notify('${TRANSACTIONS_CHANNEL}', json_build_object(
+    'op', lower(TG_OP),
+    'id', NEW.id,
+    'account_id', NEW.account_id,
+    'created', NEW.created,
+    'amount', NEW.amount,
+    'currency', NEW.currency,
+    'counterparty', NEW.counterparty_name,
+    'category', NEW.category,
+    'status', CASE WHEN NEW.decline_reason IS NOT NULL THEN 'declined'
+                   WHEN NEW.settled IS NULL THEN 'pending' ELSE 'settled' END,
+    'source', NEW.source
+  )::text);
+  RETURN NEW;
+END $$;
+
+COMMENT ON COLUMN transactions.source IS 'How the latest version arrived: webhook (real time), sync (API polling/backfill) or import (Monzo CSV export / Google Sheet). API data replaces imported rows.';
+
+-- Imported rows have no merchant record: fall back to the export's emoji and pot name.
+CREATE OR REPLACE VIEW transactions_enriched AS
+SELECT
+  t.id,
+  t.account_id,
+  a.description AS account_description,
+  t.created,
+  (t.created AT TIME ZONE 'Europe/London')::date AS local_date,
+  t.settled,
+  CASE WHEN t.decline_reason IS NOT NULL THEN 'declined'
+       WHEN t.settled IS NULL THEN 'pending'
+       ELSE 'settled' END AS status,
+  t.amount,
+  round(t.amount / 100.0, 2) AS amount_major,
+  t.currency,
+  CASE WHEN t.amount < 0 THEN 'out' ELSE 'in' END AS direction,
+  t.counterparty_name,
+  t.description,
+  t.category,
+  t.notes,
+  t.merchant_id,
+  m.name AS merchant_name,
+  m.group_id AS merchant_group_id,
+  coalesce(m.emoji, nullif(t.raw->'row'->>'Emoji', '')) AS merchant_emoji,
+  m.online AS merchant_online,
+  m.address->>'city' AS merchant_city,
+  m.address->>'postcode' AS merchant_postcode,
+  t.local_amount,
+  t.local_currency,
+  t.decline_reason,
+  t.scheme,
+  t.pot_id,
+  coalesce(p.name, nullif(t.raw->'row'->>'Pot name', '')) AS pot_name,
+  (t.pot_id IS NOT NULL OR coalesce(t.scheme, '') = 'uk_retail_pot') AS is_pot_transfer,
+  (t.amount < 0 AND t.decline_reason IS NULL AND t.pot_id IS NULL AND coalesce(t.scheme, '') <> 'uk_retail_pot') AS is_spend,
+  t.is_load,
+  t.metadata
+FROM transactions t
+LEFT JOIN merchants m ON m.id = t.merchant_id
+LEFT JOIN accounts a ON a.id = t.account_id
+LEFT JOIN pots p ON p.id = t.pot_id;
+`,
+  },
 ];
 
 /** Apply any migrations that have not run yet. Safe to call concurrently from several processes. */

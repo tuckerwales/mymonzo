@@ -83,6 +83,7 @@ export function createApp(opts: AppOptions) {
       tokenStore,
       log,
       queries: pool ? new DashboardQueries(pool) : undefined,
+      pool,
       scheduler,
       hub,
       staticDir: opts.staticDir,

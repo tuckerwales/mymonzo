@@ -10,6 +10,8 @@ import type { MonzoClient } from "../monzo/client.js";
 import { MonzoApiError, NotAuthenticatedError } from "../monzo/errors.js";
 import { buildAuthorizationUrl, exchangeAuthorizationCode, generateState } from "../monzo/oauth.js";
 import type { SearchFilters } from "../mcp/tools.js";
+import { importMonzoExport, resolveImportAccount } from "../import/importer.js";
+import type { Pool } from "../db/pool.js";
 import { readBody, send, type RouteHandler } from "../server/webhookServer.js";
 import type { TokenStore } from "../store/tokenStore.js";
 import type { WebAuth } from "./auth.js";
@@ -49,6 +51,8 @@ export interface WebDeps {
   log: Logger;
   /** Undefined without DATABASE_URL. */
   queries?: DashboardQueries;
+  /** Read-write pool, for imports. */
+  pool?: Pool;
   scheduler?: SyncScheduler;
   hub?: NotificationHub;
   staticDir?: string;
@@ -309,6 +313,15 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
       const body = await readJson(req);
       await deps.scheduler.runOnce({ full: body.full === true });
       json(res, 200, { sync: await queries.syncState() });
+      return true;
+    }
+    if (pathname === "/api/import" && method === "POST") {
+      if (!deps.pool) return json(res, 503, { error: "Imports need the database." }), true;
+      const csv = await readBody(req, 64 * 1024 * 1024);
+      const target = await resolveImportAccount(deps.pool, url.searchParams.get("account") ?? config.accountId, accountId);
+      const summary = await importMonzoExport(deps.pool, csv, target, { dryRun: url.searchParams.get("dry_run") === "1" });
+      log.info("imported Monzo export", { ...summary, errors: summary.errors.length });
+      json(res, 200, { ...summary, errors: summary.errors.slice(0, 50), error_count: summary.errors.length });
       return true;
     }
     if (pathname === "/api/dashboard" && method === "GET") {

@@ -37,7 +37,7 @@ describe.skipIf(!url)("postgres store", () => {
   beforeAll(async () => {
     pool = createPool(url!);
     await pool.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
-    expect(await migrate(pool)).toEqual([1]);
+    expect(await migrate(pool)).toEqual([1, 2]);
     expect(await migrate(pool)).toEqual([]);
     repo = new TransactionRepository(pool);
     tools = new AgentTools(createPool(url!, { readOnly: true }));

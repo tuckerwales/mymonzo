@@ -1,0 +1,9 @@
+Transaction ID,Date,Time,Type,Name,Emoji,Category,Amount,Currency,Local amount,Local currency,Notes and #tags,Address,Receipt,Description,Category split,Pot name
+tx_00009ImportWinter01,15/01/2024,08:30:00,Card payment,Bean There Coffee,☕,Eating out,-3.40,GBP,-3.40,GBP,,1 High Street,,BEAN THERE COFFEE LONDON GBR,,
+tx_00009ImportSummer02,01/07/2024,00:30:00,Card payment,Corner Grocer,🛒,Groceries,-12.05,GBP,-12.05,GBP,"Snacks, drinks and ""treats""
+for the trip",,,CORNER GROCER,,
+tx_00009ImportPot0003,02/07/2024,09:00:00,Pot transfer,Holiday,,Savings,-50.00,GBP,-50.00,GBP,,,,Holiday,,Holiday
+tx_00009ImportEuro004,10/08/2024,13:15:45,Card payment,Café du Coin,🥐,Eating out,-8.62,GBP,-10.00,EUR,,Paris,,CAFE DU COIN PARIS FRA,,
+tx_00009ImportSalary5,25/08/2024,09:00:00,Faster payment,Example Employer Ltd,,Income,"2,500.00",GBP,"2,500.00",GBP,Salary,,,EXAMPLE EMPLOYER,,
+tx_00009ImportBadDate,31/02/2024,09:00:00,Card payment,Nowhere,,General,-1.00,GBP,-1.00,GBP,,,,,,
+,,,,,,,,,,,,,,,,

@@ -172,6 +172,28 @@ run `npm run cli -- login` and then `npm run cli -- db sync --full` straight awa
 Other commands: `db migrate` (create or upgrade the schema; `serve` and `db sync` do this automatically),
 `db status`, and `db watch`, which prints transactions live as they are stored.
 
+### Importing history from Monzo's export
+
+The API only returns the last 90 days (except in the first 5 minutes after logging in). For older history, import
+Monzo's CSV export: either the **auto-export Google Sheet** (open it, select the transactions tab, then
+File > Download > Comma-separated values) or the CSV you can export from the Monzo app.
+
+- In the web interface: **Settings > Import history**. It shows what the file contains before saving anything.
+- From the command line: `npm run cli -- db import ~/Downloads/monzo.csv [--dry-run] [--account acc_...]`
+
+How it merges:
+
+- Rows are matched by Monzo's transaction id, so importing the same or an overlapping file again is safe.
+- Data from the API always wins: an import never overwrites a transaction the API has provided, and the next
+  sync replaces imported rows with the full API objects (merchant details, settlement time and so on).
+- Dates and times in the export are UK local time and are converted to UTC, summer time included. Imported
+  transactions count as settled; the export has no settlement time.
+- The export doesn't say which account it is for: it goes to `--account`, `MONZO_ACCOUNT_ID`, the only account
+  in the database, or your default account from the API, in that order.
+- Pot transfers are linked to pots by name. Imports don't fire live notifications, so a big import doesn't
+  flood open dashboards or listening agents.
+- Rows that can't be read (a bad date or amount) are listed and skipped; the rest still import.
+
 ### Schema
 
 | Object | What it holds |
@@ -252,7 +274,7 @@ annotate <txId> key=value...
 pot-deposit <potId> <amount> | pot-withdraw <potId> <amount>   (amount in pounds)
 feed --title T [--body B] [--image URL] [--url URL] [--bg #hex]
 webhooks list | register [url] | sync | delete <id> | delete-all
-db migrate | sync [--since ISO] [--full] | watch | status
+db migrate | sync [--since ISO] [--full] | import <file.csv> [--dry-run] | watch | status
 serve [--register]
 secret
 ```
@@ -276,6 +298,7 @@ src/monzo/      API client, OAuth, types, transaction helpers
 src/handlers/   webhook dispatcher and built-in handlers
 src/server/     webhook HTTP server and verification
 src/db/         Postgres schema, migrations, repository and API sync
+src/import/     Monzo CSV export / Google Sheet importer
 src/mcp/        MCP server exposing the database to agents
 src/web/        web interface: auth, dashboard API, live events, MCP over HTTP
 web/            the browser app (plain HTML/CSS/JS, no build step)

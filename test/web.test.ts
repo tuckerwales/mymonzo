@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -97,6 +98,7 @@ describe("web server", () => {
     routes.push(createWebRoutes({
       config: cfg, auth, monzo, tokenStore, log: silentLogger, staticDir,
       queries: opts.db && pool ? new DashboardQueries(pool) : undefined,
+      pool: opts.db ? pool : undefined,
       hub: opts.db ? hub : undefined,
     }));
     server = createWebhookServer({ dispatcher: new WebhookDispatcher({ monzo, config: cfg, log: silentLogger }), webhookSecret: "s3cret", log: silentLogger, routes });
@@ -201,6 +203,25 @@ describe("web server", () => {
       while (!text.includes("tx_live")) text += new TextDecoder().decode((await reader.read()).value);
       expect(text).toContain("event: transaction");
       controller.abort();
+    });
+
+    it("imports a Monzo CSV export from an upload, with a dry run first", async () => {
+      await pool!.query("TRUNCATE transactions, accounts");
+      const csv = readFileSync(new URL("./fixtures/monzo-export.csv", import.meta.url), "utf8");
+      const { base, cookie } = await start({ db: true });
+      const post = (q: string) => fetch(`${base}/api/import${q}`, { method: "POST", headers: { cookie, "Content-Type": "text/csv" }, body: csv });
+
+      // No account known yet, and the (fake) API has none either.
+      expect((await post("?dry_run=1")).status).toBe(500);
+
+      const preview = (await (await post("?dry_run=1&account=acc_x")).json()) as any;
+      expect(preview).toMatchObject({ rows: 5, inserted: 5, dryRun: true, error_count: 1, accountId: "acc_x" });
+      const done = (await (await post("?account=acc_x")).json()) as any;
+      expect(done).toMatchObject({ inserted: 5, dryRun: false });
+      expect((await pool!.query("SELECT count(*)::int AS n FROM transactions WHERE source = 'import'")).rows[0].n).toBe(5);
+
+      const crossSite = await fetch(`${base}/api/import?account=acc_x`, { method: "POST", headers: { cookie, Origin: "https://evil.example" }, body: csv });
+      expect(crossSite.status).toBe(403);
     });
 
     it("serves MCP over HTTP with a bearer token", async () => {
