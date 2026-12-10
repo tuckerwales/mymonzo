@@ -3,6 +3,12 @@ import { randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
 import { createApp, createMonzoClient } from "./app.js";
 import { loadConfig, loadDotEnv, webhookUrl, type AppConfig } from "./config.js";
+import { TRANSACTIONS_CHANNEL, migrate } from "./db/migrations.js";
+import { createPool } from "./db/pool.js";
+import { TransactionRepository } from "./db/repository.js";
+import { syncAccount } from "./db/sync.js";
+import { importMonzoExport, resolveImportAccount } from "./import/importer.js";
+import { readFile } from "node:fs/promises";
 import { consoleLogger } from "./logger.js";
 import { interactiveLogin } from "./login.js";
 import { formatMoney, parseMajorUnits } from "./money.js";
@@ -39,8 +45,23 @@ Webhooks
   webhooks delete <id>          Delete a webhook
   webhooks delete-all           Delete every webhook on the account
 
+Database (needs DATABASE_URL)
+  db migrate                    Create or upgrade the schema
+  db sync [--since ISO] [--full]
+                                Pull transactions, pots and balance from the API into Postgres.
+                                Default: the last 89 days on first run, then a 14 day re-read.
+                                --full fetches all history (only within 5 minutes of login)
+  db import <file.csv> [--dry-run]
+                                Import a Monzo CSV export (the auto-export Google Sheet's
+                                transactions tab downloaded as CSV, or the app's CSV export).
+                                Fills in history older than the API's 90 days
+  db watch                      Print transactions as they are stored, in real time
+  db status                     Show what is stored and when it was last synced
+
 Server
-  serve [--register]            Run the webhook receiver (optionally sync the webhook first)
+  serve [--register]            Run the webhook receiver (optionally sync the webhook first).
+                                With DATABASE_URL set it also stores every transaction and re-syncs
+                                every SYNC_INTERVAL_MINUTES
   secret                        Generate a random WEBHOOK_SECRET
 
 Global options
@@ -67,6 +88,8 @@ async function main(argv: string[]): Promise<void> {
       "title-color": { type: "string" },
       "body-color": { type: "string" },
       register: { type: "boolean" },
+      full: { type: "boolean" },
+      "dry-run": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -217,21 +240,102 @@ async function main(argv: string[]): Promise<void> {
           throw new Error(`Unknown webhooks subcommand: ${sub}`);
       }
     }
+    case "db": {
+      if (!config.databaseUrl) throw new Error("DATABASE_URL is not set. See .env.example.");
+      const pool = createPool(config.databaseUrl);
+      const [sub] = args;
+      try {
+        switch (sub) {
+          case "migrate": {
+            const applied = await migrate(pool);
+            console.log(applied.length ? `Applied migrations: ${applied.join(", ")}` : "Schema is up to date.");
+            return;
+          }
+          case "sync": {
+            await migrate(pool);
+            const r = await syncAccount(monzo, new TransactionRepository(pool), await account(), {
+              since: values.since,
+              full: values.full,
+              reconcileDays: config.syncReconcileDays,
+            });
+            console.log(`Synced ${r.accountId} since ${r.since ?? "the beginning"}: ${r.fetched} fetched, ${r.inserted} new, ${r.updated} changed.`);
+            return;
+          }
+          case "import": {
+            const file = args[1];
+            if (!file) throw new Error("Usage: db import <file.csv> [--account acc_...] [--dry-run]");
+            await migrate(pool);
+            const accountId = await resolveImportAccount(pool, values.account ?? config.accountId, async () => (await monzo.getDefaultAccount()).id);
+            const r = await importMonzoExport(pool, await readFile(file, "utf8"), accountId, { dryRun: values["dry-run"] });
+            const range = r.earliest ? ` from ${r.earliest.slice(0, 10)} to ${r.latest!.slice(0, 10)}` : "";
+            console.log(`${r.dryRun ? "Dry run: would import" : "Imported"} ${r.rows} transactions into ${r.accountId}${range}: ${r.inserted} new, ${r.updated} updated, ${r.unchanged} already up to date.`);
+            for (const e of r.errors.slice(0, 20)) console.log(`  line ${e.line}: ${e.message}`);
+            if (r.errors.length > 20) console.log(`  ...and ${r.errors.length - 20} more rows that could not be read.`);
+            return;
+          }
+          case "status": {
+            const { rows } = await pool.query(`
+              SELECT t.account_id, count(*)::int AS n, min(t.created) AS earliest, max(t.created) AS latest,
+                     s.last_sync_at, s.last_error
+              FROM transactions t LEFT JOIN sync_state s USING (account_id)
+              GROUP BY t.account_id, s.last_sync_at, s.last_error`);
+            if (rows.length === 0) console.log("No transactions stored yet. Run `npm run cli -- db sync`.");
+            for (const r of rows) {
+              console.log(`${r.account_id}: ${r.n} transactions, ${r.earliest?.toISOString()} to ${r.latest?.toISOString()}`);
+              console.log(`  last sync: ${r.last_sync_at?.toISOString() ?? "never"}${r.last_error ? `, last error: ${r.last_error}` : ""}`);
+            }
+            return;
+          }
+          case "watch": {
+            const client = await pool.connect();
+            client.on("notification", (msg) => {
+              const e = JSON.parse(msg.payload ?? "{}");
+              const amount = formatMoney(e.amount, e.currency).padStart(12);
+              console.log(`${new Date().toISOString().slice(11, 19)}  ${e.op.padEnd(6)} ${e.status.padEnd(8)} ${amount}  ${e.counterparty}  ${e.id}`);
+            });
+            await client.query(`LISTEN ${TRANSACTIONS_CHANNEL}`);
+            console.log("Watching for transactions (Ctrl-C to stop)...");
+            await new Promise<never>(() => {});
+            return;
+          }
+          default:
+            throw new Error("Usage: db migrate | sync | import <file> | watch | status");
+        }
+      } finally {
+        if (sub !== "watch") await pool.end();
+      }
+    }
     case "serve": {
-      const { server } = createApp({ config, log: consoleLogger, tokenStore });
+      const { server, pool, scheduler, auth, close } = createApp({ config, log: consoleLogger, tokenStore });
+      if (pool) {
+        const applied = await migrate(pool);
+        if (applied.length) consoleLogger.info("applied database migrations", { applied });
+      }
       if (values.register) {
-        const accountId = await account();
-        const { webhook, created } = await monzo.ensureWebhook(accountId, webhookUrl(config));
-        consoleLogger.info(created ? "registered webhook" : "webhook already registered", { id: webhook.id });
+        // Not fatal: on a fresh server you connect Monzo from the web interface first.
+        try {
+          const { webhook, created } = await monzo.ensureWebhook(await account(), webhookUrl(config));
+          consoleLogger.info(created ? "registered webhook" : "webhook already registered", { id: webhook.id });
+        } catch (err) {
+          consoleLogger.warn("could not register webhook yet", { error: err instanceof Error ? err.message : String(err) });
+        }
       }
       await new Promise<void>((resolve) => server.listen(config.port, resolve));
-      consoleLogger.info("listening for Monzo webhooks", { port: config.port, path: "/webhooks/monzo/<secret>" });
+      consoleLogger.info("listening", {
+        port: config.port,
+        web: auth ? (config.publicBaseUrl ?? `http://localhost:${config.port}`) : "disabled (set WEB_PASSWORD)",
+        mcp: config.agentApiToken ? "/mcp" : "disabled (set AGENT_API_TOKEN)",
+      });
+      if (pool) scheduler?.start();
       const shutdown = () => {
         consoleLogger.info("shutting down");
         server.close(async () => {
           await server.idle();
+          await close();
           process.exit(0);
         });
+        // Live-update streams never end on their own.
+        server.closeAllConnections();
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);

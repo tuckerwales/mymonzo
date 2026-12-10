@@ -1,0 +1,22 @@
+# Local Postgres for the transactions database: `docker compose up -d`
+# Then set DATABASE_URL=postgres://mymonzo:mymonzo@localhost:5432/mymonzo in .env
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mymonzo
+      POSTGRES_PASSWORD: mymonzo
+      POSTGRES_DB: mymonzo
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mymonzo"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  pgdata:

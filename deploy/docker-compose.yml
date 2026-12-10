@@ -1,0 +1,55 @@
+# Production stack: the app, Postgres, and Caddy for automatic HTTPS (Let's Encrypt).
+#   cp deploy/.env.example deploy/.env   # fill it in
+#   docker compose -f deploy/docker-compose.yml up -d --build
+services:
+  app:
+    build: ..
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://mymonzo:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/mymonzo
+      PUBLIC_BASE_URL: https://${DOMAIN:?set DOMAIN}
+      MONZO_REDIRECT_URI: https://${DOMAIN}/oauth/callback
+      TRUST_PROXY: "1"
+      PORT: "3000"
+    volumes:
+      - appdata:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mymonzo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: mymonzo
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mymonzo"]
+      interval: 5s
+      retries: 20
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+
+volumes:
+  appdata:
+  pgdata:
+  caddy_data:
+  caddy_config:

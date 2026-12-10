@@ -1,14 +1,15 @@
 {
   "name": "mymonzo",
   "version": "0.1.0",
-  "description": "Personal integration with the Monzo developer API: transaction webhooks, feed items, pots and more.",
+  "description": "Personal integration with the Monzo developer API: transaction webhooks, a real-time Postgres transactions database with an MCP server for agents, feed items, pots and more.",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22"
   },
   "bin": {
-    "mymonzo": "dist/cli.js"
+    "mymonzo": "dist/cli.js",
+    "mymonzo-mcp": "dist/mcp/main.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -17,12 +18,20 @@
     "cli": "tsx src/cli.ts",
     "start": "node dist/cli.js serve",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "mcp": "tsx src/mcp/main.ts",
+    "test:db": "TEST_DATABASE_URL=${TEST_DATABASE_URL:-postgres://mymonzo:mymonzo@localhost:5432/mymonzo_test} vitest run"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.19.0",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
   }
 }
