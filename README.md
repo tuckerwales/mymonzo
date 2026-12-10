@@ -1,17 +1,31 @@
 # mymonzo
 
-A self-hosted companion for your own [Monzo](https://monzo.com) account, built on the
-[Monzo developer API](https://docs.monzo.com). It keeps a real-time Postgres copy of your transactions, gives you
-a web dashboard over it, lets AI agents query it safely, and runs your own code on every payment.
+**Your Monzo account in your own Postgres database, in real time.** A self-hosted companion built on the
+[Monzo developer API](https://docs.monzo.com): it keeps a live copy of every transaction, gives you a private web
+dashboard over it, lets AI agents answer questions about your money (read-only), and runs your own code on every
+payment.
 
-- **Real-time transactions database**: every transaction, pot and balance stored in Postgres the moment it happens.
-- **Web dashboard**: balance, spending charts, and searchable transactions that update live.
-- **Agent access over MCP**: read-only tools for Claude Code, Claude Desktop or any MCP client.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <img alt="The mymonzo overview: combined balance, spending per day, spending by category and merchant, recent activity and pots" src="docs/screenshots/overview-light.png">
+</picture>
+
+<p align="center"><sub>Screenshots use made-up data from <a href="#try-the-demo">the demo</a>.</sub></p>
+
+## Features
+
+- **Real-time transactions database**: every transaction, pot and balance stored in Postgres the moment it happens,
+  with a documented schema and ready-made views.
+- **Web dashboard**: balance, spending charts, and searchable transactions that update live. Works on your phone,
+  in light and dark mode.
+- **Agent access over MCP**: read-only tools for Claude Code, Claude Desktop or any MCP client. Ask "what did I spend
+  on eating out each month this year?" and get an answer from your own data.
 - **Transaction webhooks**: run your own handlers on every payment (alerts, round-ups, anything).
 - **Feed items**: post cards into the Monzo app from handlers or the CLI.
 - **Full history import** from Monzo's CSV export, beyond the API's 90-day limit.
-- **Personal and joint accounts**, both picked up automatically.
-- **One-command deployment** with Docker and automatic HTTPS, then a guided setup in the browser: no API keys in config files.
+- **Personal and joint accounts**, both picked up automatically, with transfers between them kept out of your spending.
+- **One-command deployment** with Docker and automatic HTTPS, then a guided setup in the browser: no API keys in
+  config files.
 
 TypeScript on Node.js 22+. Runtime dependencies are only `pg`, `zod` and the MCP SDK; the Monzo side uses
 built-in `fetch` and `node:http`.
@@ -20,8 +34,29 @@ built-in `fetch` and `node:http`.
 > Monzo's developer API is for accessing **your own** account. This project is not affiliated with or endorsed by
 > Monzo, and it is not a way to build apps for other people.
 
+## Screenshots
+
+| Transactions | Transaction details |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/transactions-dark.png"><img alt="Transactions grouped by day, with search and filters" src="docs/screenshots/transactions-light.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/detail-dark.png"><img alt="A transaction's details: amount, status, category, notes, location and the raw API data" src="docs/screenshots/detail-light.png"></picture> |
+| **Settings** | **On your phone** |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png"><img alt="Settings: Monzo connection, webhooks, sync status, history import and agent access" src="docs/screenshots/settings-light.png"></picture> | <img alt="The overview on a phone" src="docs/screenshots/mobile-light.png" width="300"> |
+
+## How it works
+
+```
+Monzo ──webhook──▶ mymonzo ──upsert──▶ Postgres ──NOTIFY──▶ live dashboard
+      ◀──API sync every 15 min──┘          │
+                                           └──▶ MCP server (read-only) ──▶ Claude / your agent
+```
+
+Monzo calls the server the moment you pay. The server checks the transaction against the API, stores it, runs your
+handlers, and pushes it to any open dashboard. A periodic sync picks up what webhooks don't cover (settlements,
+edited notes, anything missed while the server was down).
+
 ## Contents
 
+- [Try the demo](#try-the-demo)
 - [Requirements](#requirements)
 - [Quick start (local)](#quick-start-local)
 - [Deploying to a server](#deploying-to-a-server)
@@ -33,6 +68,24 @@ built-in `fetch` and `node:http`.
 - [CLI reference](#cli-reference)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
+
+## Try the demo
+
+See the dashboard without a Monzo account or any setup. The demo fills a separate database with about a year of
+made-up transactions for a personal and a joint account, and answers the Monzo API from memory: nothing is sent to
+Monzo.
+
+```sh
+git clone https://github.com/tuckerwales/mymonzo.git
+cd mymonzo
+npm install
+docker compose up -d     # Postgres on localhost:5432
+npm run demo
+```
+
+Open <http://localhost:3000> and log in with the password `demo`. The demo uses its own database, `mymonzo_demo`
+(created if missing and wiped on each start; set `DEMO_DATABASE_URL` to use another one whose name ends in `_demo`),
+so it never touches your real data.
 
 ## Requirements
 
@@ -494,6 +547,7 @@ changed since you registered (it is kept in `settings.json`; deleting that file 
 npm install
 docker compose up -d   # Postgres for the database tests (also creates the mymonzo_test database)
 npm run dev       # runs `serve` and restarts on changes
+npm run demo      # the web interface over made-up data (see "Try the demo")
 npm test          # vitest, no network: the Monzo API is faked; database tests are skipped
 npm run test:db   # also runs the Postgres tests (TEST_DATABASE_URL, default: mymonzo_test on the compose DB;
                   # its public schema is wiped, so point it at a throwaway database)
@@ -516,6 +570,8 @@ deploy/         production Docker Compose stack with Caddy
 src/store/      token persistence
 src/settings.ts settings saved by the setup steps (Monzo client, password hash, generated secrets)
 src/cli.ts      command line entry point
+src/demo.ts     demo mode: made-up data and an in-memory Monzo API
+docs/           README screenshots (taken from `npm run demo`)
 ```
 
 Contributions are welcome. Please open an issue to discuss larger changes first, and make sure
