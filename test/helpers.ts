@@ -1,5 +1,5 @@
 import type { AppConfig } from "../src/config.js";
-import type { TokenSet, Transaction } from "../src/monzo/types.js";
+import type { Account, TokenSet, Transaction } from "../src/monzo/types.js";
 
 export interface RecordedCall {
   method: string;
@@ -56,7 +56,8 @@ export function config(overrides: Partial<AppConfig> = {}): AppConfig {
     publicBaseUrl: "https://example.test",
     webhookSecret: "s3cret",
     tokenFile: "/dev/null",
-    accountId: undefined,
+    accountIds: undefined,
+    accountTypes: ["uk_retail", "uk_retail_joint"],
     spendAlertThresholdPence: 5000,
     feedImageUrl: "https://example.test/icon.png",
     databaseUrl: undefined,
@@ -87,3 +88,12 @@ export function transaction(overrides: Partial<Transaction> = {}): Transaction {
     ...overrides,
   };
 }
+
+/** A login with personal, joint, closed and business accounts. */
+const owner = (first: string) => ({ user_id: `user_${first}`, preferred_name: `${first} Smith`, preferred_first_name: first });
+export const ACCOUNTS: Account[] = [
+  { id: "acc_joint", type: "uk_retail_joint", description: "joint", currency: "GBP", closed: false, created: "2022-01-01T00:00:00Z", owners: [owner("Alex"), owner("Sam")] },
+  { id: "acc_old", type: "uk_retail", description: "old", currency: "GBP", closed: true, created: "2018-01-01T00:00:00Z", owners: [owner("Alex")] },
+  { id: "acc_me", type: "uk_retail", description: "me", currency: "GBP", closed: false, created: "2020-01-01T00:00:00Z", owners: [owner("Alex")] },
+  { id: "acc_biz", type: "uk_business", description: "biz", currency: "GBP", closed: false, created: "2021-01-01T00:00:00Z", owners: [owner("Alex")] },
+] as Account[];

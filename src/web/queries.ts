@@ -37,9 +37,13 @@ export function periodFor(range: RangeKey, today: string): Period {
   return { start, end, prevStart: addDays(start, -days), granularity: "day" };
 }
 
-const LIST_COLUMNS = `t.id, t.created, t.local_date::text AS local_date, t.status, t.amount, t.amount_major, t.currency,
-  t.direction, t.counterparty_name, t.category, t.notes, t.description, t.merchant_emoji, m.logo AS merchant_logo,
-  t.merchant_city, t.local_amount, t.local_currency, t.decline_reason, t.pot_name, t.is_pot_transfer, t.is_spend`;
+const LIST_COLUMNS = `t.id, t.account_id, t.account_name, t.created, t.local_date::text AS local_date, t.status, t.amount,
+  t.amount_major, t.currency, t.direction, t.counterparty_name, t.category, t.notes, t.description, t.merchant_emoji,
+  m.logo AS merchant_logo, t.merchant_city, t.local_amount, t.local_currency, t.decline_reason, t.pot_name,
+  t.is_pot_transfer, t.is_internal_transfer, t.is_spend`;
+
+/** `($n IS NULL OR <col> = $n)`: an optional account filter. */
+const forAccount = (n: number, col = "account_id") => `($${n}::text IS NULL OR ${col} = $${n}::text)`;
 
 /** Fixed queries behind the web dashboard. */
 export class DashboardQueries {
@@ -50,42 +54,69 @@ export class DashboardQueries {
     return rows[0].today;
   }
 
-  async dashboard(range: RangeKey) {
+  /** Open accounts with readable names, personal first. */
+  async accounts() {
+    const { rows } = await this.pool.query(`
+      SELECT an.id, an.type, an.name, an.owners, an.currency,
+             (SELECT count(*)::int FROM transactions t WHERE t.account_id = an.id) AS transactions
+      FROM account_names an JOIN accounts a USING (id)
+      WHERE NOT an.closed
+      ORDER BY CASE an.type WHEN 'uk_retail' THEN 0 WHEN 'uk_retail_joint' THEN 1 ELSE 2 END, a.created`);
+    return rows;
+  }
+
+  /** Dashboard data for one account, or for all accounts combined (accountId undefined). */
+  async dashboard(range: RangeKey, accountId?: string) {
     const p = periodFor(range, await this.today());
+    const acc = accountId ?? null;
     const q = <T = any>(sql: string, values: unknown[] = []) => this.pool.query(sql, values).then((r) => r.rows as T[]);
     const inPeriod = "local_date >= $1::date AND local_date < $2::date";
 
     const [balances, pots, totals, previous, series, categories, merchants, recent, sync] = await Promise.all([
-      q("SELECT account_id, balance, total_balance, spend_today, currency, taken_at FROM latest_balances ORDER BY taken_at DESC"),
-      q("SELECT id, name, balance, goal_amount, currency FROM pots WHERE NOT deleted ORDER BY balance DESC"),
+      q(`SELECT b.account_id, an.name, an.owners, b.balance, b.total_balance, b.spend_today, b.currency, b.taken_at
+         FROM latest_balances b LEFT JOIN account_names an ON an.id = b.account_id
+         WHERE ${forAccount(1, "b.account_id")} AND NOT coalesce(an.closed, false)
+         ORDER BY CASE an.type WHEN 'uk_retail' THEN 0 WHEN 'uk_retail_joint' THEN 1 ELSE 2 END`, [acc]),
+      q(`SELECT p.id, p.name, p.balance, p.goal_amount, p.currency, p.account_id, an.name AS account_name
+         FROM pots p LEFT JOIN account_names an ON an.id = p.account_id
+         WHERE NOT p.deleted AND ${forAccount(1, "p.account_id")} ORDER BY p.balance DESC`, [acc]),
       q(`SELECT coalesce(-sum(amount) FILTER (WHERE is_spend), 0) AS spent,
                 count(*) FILTER (WHERE is_spend)::int AS spend_count,
-                coalesce(sum(amount) FILTER (WHERE amount > 0 AND status <> 'declined' AND NOT is_pot_transfer), 0) AS income,
+                coalesce(sum(amount) FILTER (WHERE amount > 0 AND status <> 'declined' AND NOT is_pot_transfer AND NOT is_internal_transfer), 0) AS income,
                 count(*) FILTER (WHERE status = 'pending')::int AS pending
-         FROM transactions_enriched WHERE ${inPeriod}`, [p.start, p.end]),
+         FROM transactions_enriched WHERE ${inPeriod} AND ${forAccount(3)}`, [p.start, p.end, acc]),
       q(`SELECT coalesce(-sum(amount), 0) AS spent FROM transactions_enriched
-         WHERE is_spend AND local_date >= $1::date AND local_date < $2::date`, [p.prevStart, p.start]),
+         WHERE is_spend AND local_date >= $1::date AND local_date < $2::date AND ${forAccount(3)}`, [p.prevStart, p.start, acc]),
       q(`WITH buckets AS (
            SELECT generate_series($1::date, $2::date - 1, ('1 ' || $3)::interval)::date AS bucket)
          SELECT b.bucket::text AS date, coalesce(-sum(t.amount), 0) AS spent, count(t.id)::int AS transactions
          FROM buckets b
-         LEFT JOIN transactions_enriched t ON t.is_spend AND date_trunc($3, t.local_date)::date = b.bucket
-         GROUP BY b.bucket ORDER BY b.bucket`, [p.start, p.end, p.granularity]),
+         LEFT JOIN transactions_enriched t ON t.is_spend AND date_trunc($3, t.local_date)::date = b.bucket AND ${forAccount(4, "t.account_id")}
+         GROUP BY b.bucket ORDER BY b.bucket`, [p.start, p.end, p.granularity, acc]),
       q(`SELECT category, -sum(amount) AS spent, count(*)::int AS transactions
-         FROM transactions_enriched WHERE is_spend AND ${inPeriod}
-         GROUP BY category ORDER BY spent DESC`, [p.start, p.end]),
+         FROM transactions_enriched WHERE is_spend AND ${inPeriod} AND ${forAccount(3)}
+         GROUP BY category ORDER BY spent DESC`, [p.start, p.end, acc]),
       q(`SELECT counterparty_name AS name, max(merchant_emoji) AS emoji, -sum(amount) AS spent, count(*)::int AS transactions
-         FROM transactions_enriched WHERE is_spend AND ${inPeriod}
-         GROUP BY counterparty_name ORDER BY spent DESC LIMIT 8`, [p.start, p.end]),
+         FROM transactions_enriched WHERE is_spend AND ${inPeriod} AND ${forAccount(3)}
+         GROUP BY counterparty_name ORDER BY spent DESC LIMIT 8`, [p.start, p.end, acc]),
       q(`SELECT ${LIST_COLUMNS} FROM transactions_enriched t LEFT JOIN merchants m ON m.id = t.merchant_id
-         ORDER BY t.created DESC LIMIT 8`),
-      q("SELECT max(last_sync_at) AS last_sync_at FROM sync_state"),
+         WHERE ${forAccount(1, "t.account_id")} ORDER BY t.created DESC LIMIT 8`, [acc]),
+      q(`SELECT max(last_sync_at) AS last_sync_at FROM sync_state WHERE ${forAccount(1)}`, [acc]),
     ]);
+
+    // Combined balance across accounts (only when they share a currency).
+    const currencies = new Set(balances.map((b) => b.currency));
+    const sum = (k: string) => balances.reduce((a, b) => a + Number(b[k]), 0);
+    const balance = balances.length === 0 || currencies.size > 1
+      ? (balances[0] ?? null)
+      : { balance: sum("balance"), total_balance: sum("total_balance"), spend_today: sum("spend_today"), currency: balances[0].currency };
 
     return {
       range,
+      account_id: acc,
       period: p,
-      balance: balances[0] ?? null,
+      balance,
+      balances,
       pots,
       totals: { ...totals[0], previous_spent: previous[0]?.spent ?? 0 },
       series,
@@ -129,10 +160,11 @@ export class DashboardQueries {
 
   async syncState() {
     const { rows } = await this.pool.query(`
-      SELECT s.account_id, s.last_sync_at, s.last_sync_count, s.last_error, s.last_error_at,
+      SELECT s.account_id, an.name, an.owners, s.last_sync_at, s.last_sync_count, s.last_error, s.last_error_at,
              (SELECT count(*)::int FROM transactions t WHERE t.account_id = s.account_id) AS transactions,
              (SELECT min(created) FROM transactions t WHERE t.account_id = s.account_id) AS earliest
-      FROM sync_state s ORDER BY s.last_sync_at DESC NULLS LAST`);
+      FROM sync_state s LEFT JOIN account_names an ON an.id = s.account_id
+      ORDER BY CASE an.type WHEN 'uk_retail' THEN 0 WHEN 'uk_retail_joint' THEN 1 ELSE 2 END, s.account_id`);
     return rows;
   }
 }

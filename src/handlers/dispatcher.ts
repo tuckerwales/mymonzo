@@ -53,9 +53,9 @@ export class WebhookDispatcher {
       return { status: "duplicate", failures };
     }
 
-    const accountFilter = this.ctx.config.accountId;
+    const accountFilter = this.ctx.config.accountIds;
     const accountId = (event.data as { account_id?: unknown } | null)?.account_id;
-    if (accountFilter && accountId && accountId !== accountFilter) {
+    if (accountFilter && typeof accountId === "string" && !accountFilter.includes(accountId)) {
       return { status: "ignored", failures };
     }
 

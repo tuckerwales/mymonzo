@@ -110,12 +110,12 @@ describe.skipIf(!url)("importing into Postgres", () => {
   });
 
   it("works out which account an export belongs to", async () => {
-    const fallback = async () => "acc_api";
+    const fallback = async () => ["acc_api"];
     expect(await resolveImportAccount(pool, "acc_explicit", fallback)).toBe("acc_explicit");
     expect(await resolveImportAccount(pool, undefined, fallback)).toBe("acc_api");
     await repo.upsertAccount({ id: "acc_only", type: "uk_retail", description: "", currency: "GBP", country_code: "GB", closed: false, created: "2020-01-01T00:00:00Z", owners: [] });
     expect(await resolveImportAccount(pool, undefined, fallback)).toBe("acc_only");
     await repo.upsertAccount({ id: "acc_two", type: "uk_retail_joint", description: "", currency: "GBP", country_code: "GB", closed: false, created: "2021-01-01T00:00:00Z", owners: [] });
-    await expect(resolveImportAccount(pool, undefined, async () => { throw new Error("offline"); })).rejects.toThrow(/Several accounts/);
+    await expect(resolveImportAccount(pool, undefined, async () => { throw new Error("offline"); })).rejects.toThrow(/several accounts/);
   });
 });

@@ -15,6 +15,7 @@ import { formatMoney, parseMajorUnits } from "./money.js";
 import type { MonzoClient } from "./monzo/client.js";
 import { MonzoApiError, NotAuthenticatedError } from "./monzo/errors.js";
 import { counterpartyName } from "./monzo/transactions.js";
+import { accountLabel, ensureWebhooks, resolveAccounts } from "./monzo/accounts.js";
 import { FileTokenStore } from "./store/tokenStore.js";
 
 const HELP = `mymonzo: personal Monzo API integration
@@ -65,11 +66,14 @@ Server
   secret                        Generate a random WEBHOOK_SECRET
 
 Global options
-  --account <id>                Use this account instead of MONZO_ACCOUNT_ID / the default
+  --account <id>                Act on this account only. Single-account commands (balance,
+                                transactions, pots, feed...) otherwise use your personal account;
+                                webhooks and db sync cover every account (personal and joint)
 `;
 
+/** The account for single-account commands: --account, else the first account (personal). */
 async function resolveAccountId(monzo: MonzoClient, config: AppConfig, flag?: string): Promise<string> {
-  return flag ?? config.accountId ?? (await monzo.getDefaultAccount()).id;
+  return flag ?? (await resolveAccounts(monzo, config))[0]!.id;
 }
 
 async function main(argv: string[]): Promise<void> {
@@ -109,6 +113,9 @@ async function main(argv: string[]): Promise<void> {
   const tokenStore = new FileTokenStore(config.tokenFile);
   const monzo = createMonzoClient(config, tokenStore);
   const account = () => resolveAccountId(monzo, config, values.account);
+  /** Every account in use, or just --account. */
+  const allAccounts = async () =>
+    (await resolveAccounts(monzo, config)).filter((a) => !values.account || a.id === values.account);
 
   switch (command) {
     case "login": {
@@ -130,11 +137,14 @@ async function main(argv: string[]): Promise<void> {
     case "whoami":
       console.log(await monzo.whoAmI());
       return;
-    case "accounts":
+    case "accounts": {
+      const used = new Set((await resolveAccounts(monzo, config).catch(() => [])).map((a) => a.id));
       for (const a of await monzo.listAccounts()) {
-        console.log(`${a.id}  ${a.type.padEnd(16)} ${a.closed ? "closed" : "open  "}  ${a.description}`);
+        console.log(`${used.has(a.id) ? "*" : " "} ${a.id}  ${a.type.padEnd(16)} ${a.closed ? "closed" : "open  "}  ${accountLabel(a)}`);
       }
+      console.log("\n* = used by mymonzo (set MONZO_ACCOUNT_IDS to choose)");
       return;
+    }
     case "balance": {
       const b = await monzo.getBalance(await account());
       console.log(`Balance:       ${formatMoney(b.balance, b.currency)}`);
@@ -206,23 +216,28 @@ async function main(argv: string[]): Promise<void> {
     }
     case "webhooks": {
       const [sub, arg] = args;
-      const accountId = await account();
+      const accounts = await allAccounts();
       switch (sub) {
         case undefined:
         case "list": {
-          const hooks = await monzo.listWebhooks(accountId);
-          if (hooks.length === 0) console.log("No webhooks registered.");
-          for (const h of hooks) console.log(`${h.id}  ${h.url}`);
+          for (const a of accounts) {
+            const hooks = await monzo.listWebhooks(a.id);
+            console.log(`${accountLabel(a)} (${a.id}): ${hooks.length ? "" : "no webhooks"}`);
+            for (const h of hooks) console.log(`  ${h.id}  ${h.url}`);
+          }
           return;
         }
         case "register": {
-          const hook = await monzo.registerWebhook(accountId, arg ?? webhookUrl(config));
-          console.log(`Registered ${hook.id} -> ${hook.url}`);
+          for (const a of accounts) {
+            const hook = await monzo.registerWebhook(a.id, arg ?? webhookUrl(config));
+            console.log(`${accountLabel(a)}: registered ${hook.id} -> ${hook.url}`);
+          }
           return;
         }
         case "sync": {
-          const { webhook, created } = await monzo.ensureWebhook(accountId, webhookUrl(config));
-          console.log(`${created ? "Registered" : "Already registered"}: ${webhook.id} -> ${webhook.url}`);
+          for (const r of await ensureWebhooks(monzo, accounts.map((a) => a.id), webhookUrl(config))) {
+            console.log(`${r.accountId}: ${r.created ? "registered" : "already registered"} ${r.webhookId}`);
+          }
           return;
         }
         case "delete":
@@ -231,9 +246,14 @@ async function main(argv: string[]): Promise<void> {
           console.log(`Deleted ${arg}.`);
           return;
         case "delete-all": {
-          const hooks = await monzo.listWebhooks(accountId);
-          for (const h of hooks) await monzo.deleteWebhook(h.id);
-          console.log(`Deleted ${hooks.length} webhook(s).`);
+          let deleted = 0;
+          for (const a of accounts) {
+            for (const h of await monzo.listWebhooks(a.id)) {
+              await monzo.deleteWebhook(h.id);
+              deleted++;
+            }
+          }
+          console.log(`Deleted ${deleted} webhook(s).`);
           return;
         }
         default:
@@ -253,19 +273,22 @@ async function main(argv: string[]): Promise<void> {
           }
           case "sync": {
             await migrate(pool);
-            const r = await syncAccount(monzo, new TransactionRepository(pool), await account(), {
-              since: values.since,
-              full: values.full,
-              reconcileDays: config.syncReconcileDays,
-            });
-            console.log(`Synced ${r.accountId} since ${r.since ?? "the beginning"}: ${r.fetched} fetched, ${r.inserted} new, ${r.updated} changed.`);
+            for (const a of await allAccounts()) {
+              const r = await syncAccount(monzo, new TransactionRepository(pool), a.id, {
+                since: values.since,
+                full: values.full,
+                reconcileDays: config.syncReconcileDays,
+                account: a,
+              });
+              console.log(`${accountLabel(a)} (${a.id}): synced since ${r.since ?? "the beginning"}: ${r.fetched} fetched, ${r.inserted} new, ${r.updated} changed.`);
+            }
             return;
           }
           case "import": {
             const file = args[1];
             if (!file) throw new Error("Usage: db import <file.csv> [--account acc_...] [--dry-run]");
             await migrate(pool);
-            const accountId = await resolveImportAccount(pool, values.account ?? config.accountId, async () => (await monzo.getDefaultAccount()).id);
+            const accountId = await resolveImportAccount(pool, values.account, async () => (await resolveAccounts(monzo, config)).map((a) => a.id));
             const r = await importMonzoExport(pool, await readFile(file, "utf8"), accountId, { dryRun: values["dry-run"] });
             const range = r.earliest ? ` from ${r.earliest.slice(0, 10)} to ${r.latest!.slice(0, 10)}` : "";
             console.log(`${r.dryRun ? "Dry run: would import" : "Imported"} ${r.rows} transactions into ${r.accountId}${range}: ${r.inserted} new, ${r.updated} updated, ${r.unchanged} already up to date.`);
@@ -314,8 +337,10 @@ async function main(argv: string[]): Promise<void> {
       if (values.register) {
         // Not fatal: on a fresh server you connect Monzo from the web interface first.
         try {
-          const { webhook, created } = await monzo.ensureWebhook(await account(), webhookUrl(config));
-          consoleLogger.info(created ? "registered webhook" : "webhook already registered", { id: webhook.id });
+          const accounts = await resolveAccounts(monzo, config);
+          for (const r of await ensureWebhooks(monzo, accounts.map((a) => a.id), webhookUrl(config))) {
+            consoleLogger.info(r.created ? "registered webhook" : "webhook already registered", { account: r.accountId, id: r.webhookId });
+          }
         } catch (err) {
           consoleLogger.warn("could not register webhook yet", { error: err instanceof Error ? err.message : String(err) });
         }

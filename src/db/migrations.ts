@@ -294,6 +294,107 @@ LEFT JOIN accounts a ON a.id = t.account_id
 LEFT JOIN pots p ON p.id = t.pot_id;
 `,
   },
+  {
+    id: 3,
+    name: "joint accounts",
+    sql: `
+CREATE VIEW account_names AS
+SELECT a.id, a.type, a.closed, a.currency,
+  CASE a.type WHEN 'uk_retail' THEN 'Personal'
+              WHEN 'uk_retail_joint' THEN 'Joint'
+              WHEN 'uk_business' THEN 'Business'
+              ELSE initcap(replace(replace(a.type, 'uk_', ''), '_', ' ')) END AS name,
+  (SELECT string_agg(coalesce(nullif(o->>'preferred_first_name', ''), o->>'preferred_name'), ' & ' ORDER BY n)
+     FROM jsonb_array_elements(coalesce(a.raw->'owners', '[]'::jsonb)) WITH ORDINALITY AS e(o, n)) AS owners
+FROM accounts a;
+COMMENT ON VIEW account_names IS 'Readable account names: Personal, Joint (with owners'' first names), Business.';
+
+CREATE INDEX transactions_amount_created_idx ON transactions (amount, created);
+
+-- Money moved between your own accounts (e.g. personal to joint) appears twice, once in each
+-- account. It is neither spending nor income, so is_spend leaves it out. Detected from the
+-- counterparty's account (id, or sort code and account number), or else from a matching opposite
+-- transaction in another of your accounts within 10 minutes.
+CREATE OR REPLACE VIEW transactions_enriched AS
+SELECT
+  t.id,
+  t.account_id,
+  a.description AS account_description,
+  t.created,
+  (t.created AT TIME ZONE 'Europe/London')::date AS local_date,
+  t.settled,
+  CASE WHEN t.decline_reason IS NOT NULL THEN 'declined'
+       WHEN t.settled IS NULL THEN 'pending'
+       ELSE 'settled' END AS status,
+  t.amount,
+  round(t.amount / 100.0, 2) AS amount_major,
+  t.currency,
+  CASE WHEN t.amount < 0 THEN 'out' ELSE 'in' END AS direction,
+  t.counterparty_name,
+  t.description,
+  t.category,
+  t.notes,
+  t.merchant_id,
+  m.name AS merchant_name,
+  m.group_id AS merchant_group_id,
+  coalesce(m.emoji, nullif(t.raw->'row'->>'Emoji', '')) AS merchant_emoji,
+  m.online AS merchant_online,
+  m.address->>'city' AS merchant_city,
+  m.address->>'postcode' AS merchant_postcode,
+  t.local_amount,
+  t.local_currency,
+  t.decline_reason,
+  t.scheme,
+  t.pot_id,
+  coalesce(p.name, nullif(t.raw->'row'->>'Pot name', '')) AS pot_name,
+  (t.pot_id IS NOT NULL OR coalesce(t.scheme, '') = 'uk_retail_pot') AS is_pot_transfer,
+  (t.amount < 0 AND t.decline_reason IS NULL AND t.pot_id IS NULL AND coalesce(t.scheme, '') <> 'uk_retail_pot'
+    AND NOT x.internal) AS is_spend,
+  t.is_load,
+  t.metadata,
+  an.name AS account_name,
+  x.internal AS is_internal_transfer
+FROM transactions t
+LEFT JOIN merchants m ON m.id = t.merchant_id
+LEFT JOIN accounts a ON a.id = t.account_id
+LEFT JOIN account_names an ON an.id = t.account_id
+LEFT JOIN pots p ON p.id = t.pot_id
+CROSS JOIN LATERAL (SELECT (
+  t.decline_reason IS NULL AND t.merchant_id IS NULL AND t.pot_id IS NULL
+  AND coalesce(t.scheme, '') <> 'uk_retail_pot'
+  AND coalesce(t.raw->'row'->>'Type', '') <> 'Card payment'
+  AND (
+    EXISTS (
+      SELECT 1 FROM accounts oa
+      WHERE oa.id <> t.account_id
+        AND (oa.id = t.counterparty->>'account_id'
+          OR (coalesce(oa.raw->>'account_number', '') <> ''
+              AND oa.raw->>'account_number' = t.counterparty->>'account_number'
+              AND replace(oa.raw->>'sort_code', '-', '') = replace(t.counterparty->>'sort_code', '-', ''))))
+    -- No usable details: pair it with an opposite transaction in another of our accounts, unless
+    -- that one is known to involve someone else (e.g. a partner paying in the same amount).
+    OR (coalesce(t.counterparty->>'account_number', '') = '' AND coalesce(t.counterparty->>'account_id', '') = ''
+      AND EXISTS (
+        SELECT 1 FROM transactions o
+        WHERE o.amount = -t.amount
+          AND o.created BETWEEN t.created - interval '10 minutes' AND t.created + interval '10 minutes'
+          AND o.account_id <> t.account_id
+          AND o.merchant_id IS NULL AND o.decline_reason IS NULL AND o.pot_id IS NULL
+          AND coalesce(o.scheme, '') <> 'uk_retail_pot'
+          AND coalesce(o.raw->'row'->>'Type', '') <> 'Card payment'
+          AND ((coalesce(o.counterparty->>'account_number', '') = '' AND coalesce(o.counterparty->>'account_id', '') = '')
+            OR EXISTS (
+              SELECT 1 FROM accounts oa2
+              WHERE oa2.id = t.account_id
+                AND (oa2.id = o.counterparty->>'account_id'
+                  OR (coalesce(oa2.raw->>'account_number', '') <> ''
+                      AND oa2.raw->>'account_number' = o.counterparty->>'account_number'
+                      AND replace(oa2.raw->>'sort_code', '-', '') = replace(o.counterparty->>'sort_code', '-', '')))))))
+  )) AS internal) x;
+
+COMMENT ON VIEW transactions_enriched IS 'Transactions joined with merchant, account and pot details. Start here. amount is pence (negative = out); amount_major is pounds. account_name is Personal / Joint. is_spend excludes declines, pot transfers and transfers between your own accounts (is_internal_transfer). local_date is the UK calendar date.';
+`,
+  },
 ];
 
 /** Apply any migrations that have not run yet. Safe to call concurrently from several processes. */

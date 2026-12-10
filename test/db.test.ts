@@ -4,15 +4,17 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { migrate } from "../src/db/migrations.js";
 import { createPool, type Pool } from "../src/db/pool.js";
 import { TransactionRepository } from "../src/db/repository.js";
-import { defaultSince, syncAccount } from "../src/db/sync.js";
+import { defaultSince, SyncScheduler, syncAccount } from "../src/db/sync.js";
 import { WebhookDispatcher } from "../src/handlers/dispatcher.js";
 import { persistTransaction } from "../src/handlers/persist.js";
 import { silentLogger } from "../src/logger.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { AgentTools } from "../src/mcp/tools.js";
+import { resolveAccounts } from "../src/monzo/accounts.js";
 import { MonzoClient } from "../src/monzo/client.js";
+import type { Account, Transaction } from "../src/monzo/types.js";
 import { MemoryTokenStore } from "../src/store/tokenStore.js";
-import { config, fakeFetch, route, tokens, transaction } from "./helpers.js";
+import { ACCOUNTS, config, fakeFetch, route, tokens, transaction } from "./helpers.js";
 
 describe("defaultSince", () => {
   const now = new Date("2026-12-10T12:00:00Z");
@@ -37,7 +39,7 @@ describe.skipIf(!url)("postgres store", () => {
   beforeAll(async () => {
     pool = createPool(url!);
     await pool.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
-    expect(await migrate(pool)).toEqual([1, 2]);
+    expect(await migrate(pool)).toEqual([1, 2, 3]);
     expect(await migrate(pool)).toEqual([]);
     repo = new TransactionRepository(pool);
     tools = new AgentTools(createPool(url!, { readOnly: true }));
@@ -165,6 +167,53 @@ describe.skipIf(!url)("postgres store", () => {
     const { rows } = await pool.query("SELECT id, source FROM transactions");
     expect(rows).toEqual([{ id: "tx_hook", source: "webhook" }]);
     expect((await pool.query("SELECT balance FROM latest_balances")).rows).toEqual([{ balance: 1 }]);
+  });
+
+  it("treats money moved between your own accounts as neither spending nor income", async () => {
+    await repo.upsertAccount({ ...ACCOUNTS[2]!, id: "acc_1", account_number: "11112222", sort_code: "040004" } as Account);
+    await repo.upsertAccount({ ...ACCOUNTS[0]!, id: "acc_j", account_number: "33334444", sort_code: "040004" } as Account);
+    const transfer = (o: Partial<Transaction>) => transaction({ merchant: null, category: "transfers", scheme: "payport_faster_payments", ...o });
+    const at = "2026-12-05T09:00:00Z";
+    // Personal -> joint, with the joint account's details on the outgoing side.
+    await repo.upsertTransaction(transfer({ id: "tx_out", amount: -50000, created: at, counterparty: { account_number: "33334444", sort_code: "04-00-04", name: "Joint" } as any }), "sync");
+    // The joint side carries no usable counterparty, so it is matched by amount and time.
+    await repo.upsertTransaction(transfer({ id: "tx_in", account_id: "acc_j", amount: 50000, created: "2026-12-05T09:00:03Z" }), "sync");
+    // A partner paying the same amount into the joint account at the same time, and rent paid to a stranger.
+    await repo.upsertTransaction(transfer({ id: "tx_partner", account_id: "acc_j", amount: 50000, created: "2026-12-05T09:00:01Z", counterparty: { account_number: "99998888", sort_code: "201010", name: "Sam" } as any }), "sync");
+    await repo.upsertTransaction(transfer({ id: "tx_rent", account_id: "acc_j", amount: -90000, created: "2026-12-06T10:00:00Z" }), "sync");
+    // A card payment of the same size as a transfer is still spending.
+    await repo.upsertTransaction(transaction({ id: "tx_card", amount: -50000, created: "2026-12-05T09:01:00Z" }), "webhook");
+
+    const { rows } = await pool.query("SELECT id, account_name, is_internal_transfer, is_spend FROM transactions_enriched ORDER BY id");
+    expect(rows).toEqual([
+      { id: "tx_card", account_name: "Personal", is_internal_transfer: false, is_spend: true },
+      { id: "tx_in", account_name: "Joint", is_internal_transfer: true, is_spend: false },
+      { id: "tx_out", account_name: "Personal", is_internal_transfer: true, is_spend: false },
+      { id: "tx_partner", account_name: "Joint", is_internal_transfer: false, is_spend: false },
+      { id: "tx_rent", account_name: "Joint", is_internal_transfer: false, is_spend: true },
+    ]);
+    expect((await pool.query("SELECT owners FROM account_names WHERE id = 'acc_j'")).rows[0].owners).toBe("Alex & Sam");
+  });
+
+  it("syncs every account, and one failing account does not stop the others", async () => {
+    const { monzo } = monzoWith([
+      route("GET", "/accounts", () => ({ body: { accounts: [{ ...ACCOUNTS[2], id: "acc_1" }, { ...ACCOUNTS[0], id: "acc_j" }] } })),
+      route("GET", "/transactions", (c) => c.url.searchParams.get("account_id") === "acc_j"
+        ? { status: 403, body: { code: "forbidden.insufficient_permissions", message: "Approve in app" } }
+        : { body: { transactions: [transaction({ id: "tx_p" })] } }),
+      route("GET", "/pots", () => ({ body: { pots: [] } })),
+      route("GET", "/balance", () => ({ body: { balance: 1, total_balance: 1, currency: "GBP", spend_today: 0 } })),
+    ]);
+    const scheduler = new SyncScheduler({
+      monzo, repo, log: silentLogger, intervalMs: 0, reconcileDays: 14,
+      accounts: () => resolveAccounts(monzo, config()),
+    });
+    await scheduler.runOnce();
+    const { rows } = await pool.query("SELECT account_id, last_sync_count, last_error IS NOT NULL AS failed FROM sync_state ORDER BY account_id");
+    expect(rows).toEqual([
+      { account_id: "acc_1", last_sync_count: 1, failed: false },
+      { account_id: "acc_j", last_sync_count: null, failed: true },
+    ]);
   });
 
   it("serves the tools over MCP", async () => {

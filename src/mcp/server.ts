@@ -6,6 +6,9 @@ const INSTRUCTIONS = `Read-only access to the user's Monzo bank transactions, st
 Amounts: the "amount" columns are integers in pence, negative = money out. "amount_major" and the summary tools are in pounds.
 Start with search_transactions / spending_summary / account_overview. For anything else, call describe_database once,
 then run_sql against the transactions_enriched view (is_spend excludes declines and pot transfers; local_date is the UK date).
+Accounts: the user may have a personal and a joint account (account_overview lists them; account_name says which).
+Tools cover all accounts unless you pass account_id. Money moved between the user's own accounts has
+is_internal_transfer = true and is excluded from spending (is_spend), so combined totals don't count it twice.
 Use wait_for_transactions to react to new payments as they happen.`;
 
 const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
@@ -63,7 +66,7 @@ export function createMcpServer(tools: AgentTools): McpServer {
   server.registerTool(
     "spending_summary",
     {
-      description: "Total spending in pounds (money out, excluding declines and pot transfers) grouped by category, merchant, day, week or month.",
+      description: "Total spending in pounds (money out, excluding declines, pot transfers and transfers between the user's own accounts) grouped by category, merchant, day, week or month. All accounts unless account_id is given.",
       inputSchema: {
         group_by: z.enum(["category", "merchant", "day", "week", "month"]),
         from: isoDate.optional().describe("Inclusive start"),

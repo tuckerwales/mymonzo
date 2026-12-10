@@ -10,8 +10,13 @@ export interface AppConfig {
   /** Random secret embedded in the webhook path, since Monzo does not sign webhook requests. */
   webhookSecret: string | undefined;
   tokenFile: string;
-  /** Optional: restrict webhook handling and defaults to this account. */
-  accountId: string | undefined;
+  /**
+   * Restrict everything (sync, webhooks, handlers) to these accounts. Default: every open account
+   * whose type is in `accountTypes`, so a personal and a joint account both work out of the box.
+   */
+  accountIds: string[] | undefined;
+  /** Account types used when `accountIds` is not set. */
+  accountTypes: string[];
   /** Spend at or above this many pence produces a feed item. 0 disables. */
   spendAlertThresholdPence: number;
   /** Image shown on feed items. */
@@ -45,6 +50,11 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
   return value;
 }
 
+function list(value: string | undefined): string[] | undefined {
+  const items = (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  return items.length ? items : undefined;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const port = Number(env.PORT ?? 3000);
   return {
@@ -57,7 +67,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     publicBaseUrl: env.PUBLIC_BASE_URL?.replace(/\/+$/, "") || undefined,
     webhookSecret: env.WEBHOOK_SECRET || undefined,
     tokenFile: resolve(env.TOKEN_FILE ?? ".data/tokens.json"),
-    accountId: env.MONZO_ACCOUNT_ID || undefined,
+    accountIds: list(env.MONZO_ACCOUNT_IDS || env.MONZO_ACCOUNT_ID),
+    accountTypes: list(env.MONZO_ACCOUNT_TYPES) ?? ["uk_retail", "uk_retail_joint"],
     spendAlertThresholdPence: Number(env.SPEND_ALERT_THRESHOLD_PENCE ?? 5000),
     feedImageUrl: env.FEED_IMAGE_URL ?? "https://www.gravatar.com/avatar/?d=identicon&s=128",
     databaseUrl: env.DATABASE_URL || undefined,

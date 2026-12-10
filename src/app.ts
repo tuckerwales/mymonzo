@@ -8,6 +8,7 @@ import { WebhookDispatcher } from "./handlers/dispatcher.js";
 import { persistTransaction } from "./handlers/persist.js";
 import type { EventHandler, Logger, TransactionHandler } from "./handlers/types.js";
 import { AgentTools } from "./mcp/tools.js";
+import { resolveAccounts } from "./monzo/accounts.js";
 import { MonzoClient } from "./monzo/client.js";
 import { createWebhookServer, verifyViaApi, type RouteHandler } from "./server/webhookServer.js";
 import { FileTokenStore, type TokenStore } from "./store/tokenStore.js";
@@ -52,7 +53,7 @@ export function createApp(opts: AppOptions) {
         monzo,
         repo,
         log,
-        accountId: async () => config.accountId ?? (await monzo.getDefaultAccount()).id,
+        accounts: () => resolveAccounts(monzo, config),
         intervalMs: config.syncIntervalMinutes * 60_000,
         reconcileDays: config.syncReconcileDays,
       })
