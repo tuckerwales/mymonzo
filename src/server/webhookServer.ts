@@ -19,7 +19,14 @@ export interface WebhookServerOptions {
    * the transaction from the API before handlers see it, so forged payloads are dropped.
    */
   verify?: (event: WebhookEvent) => Promise<WebhookEvent | undefined>;
+  /**
+   * Extra routes (web UI, API, MCP), tried in order for any request that is not a webhook.
+   * A route returns true when it handled the request.
+   */
+  routes?: RouteHandler[];
 }
+
+export type RouteHandler = (req: IncomingMessage, res: ServerResponse, url: URL) => Promise<boolean> | boolean;
 
 /** Re-fetch transactions from the API so handlers only ever see genuine, merchant-expanded data. */
 export function verifyViaApi(monzo: MonzoClient) {
@@ -42,7 +49,7 @@ function secretMatches(given: string, expected: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+export function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -60,7 +67,7 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function send(res: ServerResponse, status: number, body: unknown) {
+export function send(res: ServerResponse, status: number, body: unknown) {
   const payload = typeof body === "string" ? body : JSON.stringify(body);
   res.writeHead(status, {
     "Content-Type": typeof body === "string" ? "text/plain; charset=utf-8" : "application/json",
@@ -94,7 +101,17 @@ export function createWebhookServer(opts: WebhookServerOptions): Server & { idle
 
     if (req.method === "GET" && url.pathname === "/healthz") return send(res, 200, { ok: true });
 
-    if (!url.pathname.startsWith(WEBHOOK_PREFIX)) return send(res, 404, "Not found");
+    if (!url.pathname.startsWith(WEBHOOK_PREFIX)) {
+      try {
+        for (const route of opts.routes ?? []) if (await route(req, res, url)) return;
+      } catch (err) {
+        opts.log.error("request failed", { path: url.pathname, error: err instanceof Error ? err.message : String(err) });
+        if (!res.headersSent) return send(res, 500, { error: "Internal error" });
+        res.end();
+        return;
+      }
+      return send(res, 404, "Not found");
+    }
     const given = decodeURIComponent(url.pathname.slice(WEBHOOK_PREFIX.length));
     if (!secretMatches(given, opts.webhookSecret)) return send(res, 404, "Not found");
     if (req.method !== "POST") return send(res, 405, "Method not allowed");

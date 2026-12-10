@@ -21,6 +21,28 @@ export interface SearchFilters {
   include_pot_transfers?: boolean;
   account_id?: string;
   limit?: number;
+  offset?: number;
+}
+
+/** WHERE clause (against transactions_enriched) and parameters for a set of search filters. */
+export function transactionFilter(f: SearchFilters): { where: string; values: unknown[] } {
+  const clauses: string[] = [];
+  const values: unknown[] = [];
+  const add = (sql: string, value: unknown) => {
+    values.push(value);
+    clauses.push(sql.replaceAll("$?", `$${values.length}`));
+  };
+  if (f.text) add("(counterparty_name ILIKE $? OR description ILIKE $? OR notes ILIKE $? OR merchant_name ILIKE $?)", `%${f.text.replace(/[\\%_]/g, "\\$&")}%`);
+  if (f.category) add("category = $?", f.category);
+  if (f.from) add("created >= $?::timestamptz", f.from);
+  if (f.to) add("created < $?::timestamptz", f.to);
+  if (f.min_amount !== undefined) add("abs(amount) >= $?", Math.round(f.min_amount * 100));
+  if (f.max_amount !== undefined) add("abs(amount) <= $?", Math.round(f.max_amount * 100));
+  if (f.direction) add("direction = $?", f.direction);
+  if (f.status) add("status = $?", f.status);
+  if (f.account_id) add("account_id = $?", f.account_id);
+  if (!f.include_pot_transfers) clauses.push("NOT is_pot_transfer");
+  return { where: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "", values };
 }
 
 export type SummaryGrouping = "category" | "merchant" | "day" | "week" | "month";
@@ -109,27 +131,11 @@ export class AgentTools {
   }
 
   async searchTransactions(f: SearchFilters): Promise<QueryResult> {
-    const where: string[] = [];
-    const values: unknown[] = [];
-    const add = (sql: string, value: unknown) => {
-      values.push(value);
-      where.push(sql.replaceAll("$?", `$${values.length}`));
-    };
-    if (f.text) add("(counterparty_name ILIKE $? OR description ILIKE $? OR notes ILIKE $? OR merchant_name ILIKE $?)", `%${f.text}%`);
-    if (f.category) add("category = $?", f.category);
-    if (f.from) add("created >= $?::timestamptz", f.from);
-    if (f.to) add("created < $?::timestamptz", f.to);
-    if (f.min_amount !== undefined) add("abs(amount) >= $?", Math.round(f.min_amount * 100));
-    if (f.max_amount !== undefined) add("abs(amount) <= $?", Math.round(f.max_amount * 100));
-    if (f.direction) add("direction = $?", f.direction);
-    if (f.status) add("status = $?", f.status);
-    if (f.account_id) add("account_id = $?", f.account_id);
-    if (!f.include_pot_transfers) where.push("NOT is_pot_transfer");
+    const { where, values } = transactionFilter(f);
     const limit = Math.min(Math.max(1, f.limit ?? 50), this.maxRows);
-    values.push(limit + 1);
-    const sql = `SELECT ${SEARCH_COLUMNS} FROM transactions_enriched
-      ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-      ORDER BY created DESC LIMIT $${values.length}`;
+    values.push(limit + 1, Math.max(0, f.offset ?? 0));
+    const sql = `SELECT ${SEARCH_COLUMNS} FROM transactions_enriched ${where}
+      ORDER BY created DESC, id LIMIT $${values.length - 1} OFFSET $${values.length}`;
     return this.readOnly(async (q) => {
       const res = await q(sql, values);
       return {

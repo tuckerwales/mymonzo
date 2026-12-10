@@ -22,6 +22,16 @@ export interface AppConfig {
   syncIntervalMinutes: number;
   /** How many days back each periodic sync re-reads, to pick up settlements and edits. */
   syncReconcileDays: number;
+  /** Password for the web interface. Unset disables it. */
+  webPassword: string | undefined;
+  /** Key for signing session cookies. Default: derived from WEB_PASSWORD and WEBHOOK_SECRET. */
+  sessionSecret: string | undefined;
+  /** Bearer token for the MCP endpoint at /mcp. Unset disables it. */
+  agentApiToken: string | undefined;
+  /** Database URL for agent queries (ideally a read-only role). Default: DATABASE_URL. */
+  agentDatabaseUrl: string | undefined;
+  /** Trust X-Forwarded-For (set when behind a reverse proxy such as Caddy). */
+  trustProxy: boolean;
 }
 
 /** Load `.env` from the working directory (if present) without overriding real env vars. */
@@ -53,6 +63,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     databaseUrl: env.DATABASE_URL || undefined,
     syncIntervalMinutes: Number(env.SYNC_INTERVAL_MINUTES ?? 15),
     syncReconcileDays: Number(env.SYNC_RECONCILE_DAYS ?? 14),
+    webPassword: env.WEB_PASSWORD || undefined,
+    sessionSecret: env.SESSION_SECRET || undefined,
+    agentApiToken: env.AGENT_API_TOKEN || undefined,
+    agentDatabaseUrl: env.AGENT_DATABASE_URL || undefined,
+    trustProxy: ["1", "true", "yes"].includes((env.TRUST_PROXY ?? "").toLowerCase()),
   };
 }
 

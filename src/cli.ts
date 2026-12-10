@@ -287,27 +287,36 @@ async function main(argv: string[]): Promise<void> {
       }
     }
     case "serve": {
-      const { server, pool, scheduler } = createApp({ config, log: consoleLogger, tokenStore });
+      const { server, pool, scheduler, auth, close } = createApp({ config, log: consoleLogger, tokenStore });
       if (pool) {
         const applied = await migrate(pool);
         if (applied.length) consoleLogger.info("applied database migrations", { applied });
       }
       if (values.register) {
-        const accountId = await account();
-        const { webhook, created } = await monzo.ensureWebhook(accountId, webhookUrl(config));
-        consoleLogger.info(created ? "registered webhook" : "webhook already registered", { id: webhook.id });
+        // Not fatal: on a fresh server you connect Monzo from the web interface first.
+        try {
+          const { webhook, created } = await monzo.ensureWebhook(await account(), webhookUrl(config));
+          consoleLogger.info(created ? "registered webhook" : "webhook already registered", { id: webhook.id });
+        } catch (err) {
+          consoleLogger.warn("could not register webhook yet", { error: err instanceof Error ? err.message : String(err) });
+        }
       }
       await new Promise<void>((resolve) => server.listen(config.port, resolve));
-      consoleLogger.info("listening for Monzo webhooks", { port: config.port, path: "/webhooks/monzo/<secret>" });
-      scheduler?.start();
+      consoleLogger.info("listening", {
+        port: config.port,
+        web: auth ? (config.publicBaseUrl ?? `http://localhost:${config.port}`) : "disabled (set WEB_PASSWORD)",
+        mcp: config.agentApiToken ? "/mcp" : "disabled (set AGENT_API_TOKEN)",
+      });
+      if (pool) scheduler?.start();
       const shutdown = () => {
         consoleLogger.info("shutting down");
         server.close(async () => {
           await server.idle();
-          await scheduler?.stop();
-          await pool?.end();
+          await close();
           process.exit(0);
         });
+        // Live-update streams never end on their own.
+        server.closeAllConnections();
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);

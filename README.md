@@ -7,11 +7,58 @@ A personal integration with the [Monzo developer API](https://docs.monzo.com). I
 - creates **feed items** in the Monzo app (from handlers or the CLI),
 - keeps a **real-time Postgres database** of your transactions, pots and balances,
 - exposes that database to **agents** over MCP (Claude Code, Claude Desktop, or any MCP client),
+- has a **web dashboard** (balance, spending charts, searchable transactions that update live) and
+  **deploys to a server** with Docker and automatic HTTPS,
 - covers the rest of the personal API: accounts, balance, transactions, metadata annotations, pots, attachments and receipts.
 
 TypeScript on Node 22+. Runtime dependencies are only `pg` and the MCP SDK; the Monzo side uses built-in `fetch` and `node:http`.
 
-## Setup
+## Deploying to a server
+
+`deploy/` holds a Docker Compose stack: the app, Postgres, and [Caddy](https://caddyserver.com) for automatic
+HTTPS. Any small VPS with Docker works.
+
+1. Point a domain (e.g. `money.example.com`) at the server with a DNS A/AAAA record, and open ports 80 and 443.
+2. At <https://developers.monzo.com>, create a **Confidential** OAuth client with Redirect URL
+   `https://money.example.com/oauth/callback`.
+3. On the server:
+   ```sh
+   git clone <this repo> && cd mymonzo
+   cp deploy/.env.example deploy/.env    # fill in DOMAIN, Monzo client, WEB_PASSWORD and the secrets
+   docker compose -f deploy/docker-compose.yml up -d --build
+   ```
+4. Open `https://money.example.com`, log in with `WEB_PASSWORD`, and go to **Settings**:
+   1. **Connect Monzo**, click the magic link Monzo emails you, then approve access in the Monzo app and press **Check again**.
+   2. Press **Import full history** within 5 minutes if you want more than 90 days (Monzo's rule), or just **Sync now**.
+   3. Press **Register webhook**. From then on transactions appear the moment they happen.
+
+Tokens live in the `appdata` volume and the database in `pgdata`. CLI commands run inside the container, e.g.
+`docker compose -f deploy/docker-compose.yml exec app node dist/cli.js db status`.
+To update: `git pull && docker compose -f deploy/docker-compose.yml up -d --build`.
+
+### Web interface
+
+- **Overview**: balance, spending and money in for the last 7 / 30 / 90 days or 12 months (compared with the period
+  before), spending per day or month, spending by category and merchant, pots, and recent activity.
+- **Transactions**: search and filter by text, category, direction, status and date, grouped by day. Click one for
+  its details and the raw API data.
+- **Settings**: Monzo connection, webhook, sync status, and agent access.
+- **Live**: new transactions pop up and the page refreshes itself (server-sent events from Postgres `NOTIFY`).
+
+Security: one password (`WEB_PASSWORD`), HTTP-only signed session cookies (30 days), 10 wrong guesses per 15 minutes
+per address, cross-site requests refused, and a strict Content Security Policy. Changing `WEB_PASSWORD` logs
+everyone out. The webhook endpoint stays protected by its secret path and API verification.
+
+### Agents on a deployed server
+
+With `AGENT_API_TOKEN` set, the same read-only MCP tools are served over HTTP at `https://<domain>/mcp`:
+
+```sh
+claude mcp add --transport http mymonzo https://money.example.com/mcp \
+  --header "Authorization: Bearer <AGENT_API_TOKEN>"
+```
+
+## Local setup
 
 1. Create a client at <https://developers.monzo.com> (Clients > New OAuth Client):
    - **Redirect URL**: `http://localhost:8765/oauth/callback`
@@ -116,6 +163,8 @@ echo 'DATABASE_URL=postgres://mymonzo:mymonzo@localhost:5432/mymonzo' >> .env
 npm run cli -- db sync                  # creates the schema and backfills the last 89 days
 npm run serve -- --register             # now stays in sync in real time
 ```
+
+Add `WEB_PASSWORD=...` to `.env` and the dashboard is at <http://localhost:3000>.
 
 Monzo only serves the last 90 days of history once a login is more than 5 minutes old. To import everything,
 run `npm run cli -- login` and then `npm run cli -- db sync --full` straight away.
@@ -228,6 +277,9 @@ src/handlers/   webhook dispatcher and built-in handlers
 src/server/     webhook HTTP server and verification
 src/db/         Postgres schema, migrations, repository and API sync
 src/mcp/        MCP server exposing the database to agents
+src/web/        web interface: auth, dashboard API, live events, MCP over HTTP
+web/            the browser app (plain HTML/CSS/JS, no build step)
+deploy/         production Docker Compose stack with Caddy
 src/store/      token persistence
 src/cli.ts      command line entry point
 ```

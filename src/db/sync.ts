@@ -98,13 +98,16 @@ export class SyncScheduler {
     }
   }
 
-  /** Run a sync now, unless one is already running (then wait for that one). Never throws. */
-  runOnce(): Promise<void> {
+  /**
+   * Run a sync now, unless one is already running (then wait for that one). Never throws.
+   * `full` fetches all history, which Monzo only allows within 5 minutes of logging in.
+   */
+  runOnce(opts: { full?: boolean } = {}): Promise<void> {
     this.running ??= (async () => {
       let accountId: string | undefined;
       try {
         accountId = await this.deps.accountId();
-        const r = await syncAccount(this.deps.monzo, this.deps.repo, accountId, { reconcileDays: this.deps.reconcileDays });
+        const r = await syncAccount(this.deps.monzo, this.deps.repo, accountId, { reconcileDays: this.deps.reconcileDays, full: opts.full });
         this.deps.log.info("database sync complete", { ...r });
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
