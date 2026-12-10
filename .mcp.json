@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mymonzo": {
+      "command": "npx",
+      "args": ["tsx", "src/mcp/main.ts"]
+    }
+  }
+}

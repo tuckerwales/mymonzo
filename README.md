@@ -5,9 +5,11 @@ A personal integration with the [Monzo developer API](https://docs.monzo.com). I
 - logs in with OAuth and keeps the access token fresh (refresh tokens are rotated and persisted),
 - subscribes to **transaction webhooks** and runs your own handlers on every `transaction.created` event,
 - creates **feed items** in the Monzo app (from handlers or the CLI),
+- keeps a **real-time Postgres database** of your transactions, pots and balances,
+- exposes that database to **agents** over MCP (Claude Code, Claude Desktop, or any MCP client),
 - covers the rest of the personal API: accounts, balance, transactions, metadata annotations, pots, attachments and receipts.
 
-TypeScript on Node 22+, with no runtime dependencies (built-in `fetch` and `node:http`).
+TypeScript on Node 22+. Runtime dependencies are only `pg` and the MCP SDK; the Monzo side uses built-in `fetch` and `node:http`.
 
 ## Setup
 
@@ -88,6 +90,92 @@ export const roundUp: TransactionHandler = {
 Add it to `defaultTransactionHandlers` in `src/handlers/builtin.ts`, or pass `transactionHandlers` to
 `createApp()`. For other event types, register an `EventHandler` with `type: "some.event"` or `"*"`.
 
+## Transactions database
+
+Every transaction is stored in Postgres the moment Monzo tells us about it, so an agent (or SQL, or a dashboard)
+always has an up-to-date copy.
+
+```
+Monzo ──webhook──▶ serve ──upsert──▶ Postgres ──NOTIFY monzo_transactions──▶ db watch / agents
+      ◀──API sync every 15 min──┘                │
+                                                 └──▶ MCP server (read-only) ──▶ Claude / your agent
+```
+
+- **Webhooks** insert new transactions instantly (after the usual API verification).
+- **A periodic sync** (every `SYNC_INTERVAL_MINUTES`, default 15) re-reads the last `SYNC_RECONCILE_DAYS` (default 14)
+  days. Monzo sends no webhook when a payment settles or you edit its notes, so this is what keeps those current; it also
+  fills any gap while the server was down, and refreshes pots and the balance.
+- Rows are only rewritten when Monzo's copy changed, and every insert or real change fires a Postgres
+  `NOTIFY` on the `monzo_transactions` channel with a small JSON payload.
+
+### Set up
+
+```sh
+docker compose up -d                    # or use any Postgres 14+ (Supabase, Neon, RDS...)
+echo 'DATABASE_URL=postgres://mymonzo:mymonzo@localhost:5432/mymonzo' >> .env
+npm run cli -- db sync                  # creates the schema and backfills the last 89 days
+npm run serve -- --register             # now stays in sync in real time
+```
+
+Monzo only serves the last 90 days of history once a login is more than 5 minutes old. To import everything,
+run `npm run cli -- login` and then `npm run cli -- db sync --full` straight away.
+
+Other commands: `db migrate` (create or upgrade the schema; `serve` and `db sync` do this automatically),
+`db status`, and `db watch`, which prints transactions live as they are stored.
+
+### Schema
+
+| Object | What it holds |
+| --- | --- |
+| `transactions_enriched` (view) | **Start here.** Transactions joined with merchant, account and pot; adds `amount_major` (pounds), `status` (pending / settled / declined), `direction`, `is_spend`, `is_pot_transfer`, `local_date` (UK date) |
+| `transactions` | One row per Monzo transaction; `raw` keeps the full API object |
+| `merchants`, `accounts`, `pots` | Reference data, refreshed on every sync |
+| `balance_snapshots`, `latest_balances` (view) | Balance over time, recorded after each transaction and sync |
+| `daily_spending`, `monthly_category_spending` (views) | Ready-made spending rollups in pounds |
+| `sync_state` | When each account last synced, and the last error |
+
+Amounts in tables are integers in pence, negative for money out. Every table and important column carries a
+`COMMENT`, which is what agents read to understand the data.
+
+## Using it from an agent (MCP)
+
+`src/mcp/main.ts` is an MCP server (stdio) over the database. This repo's `.mcp.json` registers it, so
+**Claude Code picks it up automatically** when started in this directory. For Claude Desktop or other clients:
+
+```json
+{
+  "mcpServers": {
+    "mymonzo": { "command": "npx", "args": ["tsx", "src/mcp/main.ts"], "cwd": "/path/to/mymonzo" }
+  }
+}
+```
+
+It reads `DATABASE_URL` (or `AGENT_DATABASE_URL`) from `.env`. Tools:
+
+| Tool | Does |
+| --- | --- |
+| `search_transactions` | Filter by text, category, dates, amount range, direction, status |
+| `spending_summary` | Spending grouped by category, merchant, day, week or month |
+| `account_overview` | Balances, pots, how much history is stored, sync health |
+| `describe_database` | Tables, views, columns and their documentation |
+| `run_sql` | Any single read-only SQL statement |
+| `wait_for_transactions` | Blocks until new or changed transactions arrive (LISTEN/NOTIFY), then returns them |
+
+Ask things like "how much did I spend on eating out each month this year?", "what are my recurring payments?",
+or "wait for my next payment and tell me if it's over £20".
+
+**The agent cannot change anything.** Every tool call runs in a `READ ONLY` transaction with a 15 second statement
+timeout, one statement at a time. For defence in depth, give it a role that can only read:
+
+```sql
+CREATE ROLE mymonzo_agent LOGIN PASSWORD 'change-me';
+GRANT USAGE ON SCHEMA public TO mymonzo_agent;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO mymonzo_agent;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO mymonzo_agent;
+```
+
+and set `AGENT_DATABASE_URL=postgres://mymonzo_agent:change-me@localhost:5432/mymonzo`.
+
 ## Feed items
 
 ```sh
@@ -115,6 +203,7 @@ annotate <txId> key=value...
 pot-deposit <potId> <amount> | pot-withdraw <potId> <amount>   (amount in pounds)
 feed --title T [--body B] [--image URL] [--url URL] [--bg #hex]
 webhooks list | register [url] | sync | delete <id> | delete-all
+db migrate | sync [--since ISO] [--full] | watch | status
 serve [--register]
 secret
 ```
@@ -124,7 +213,9 @@ All commands accept `--account <id>`. Run `npm run cli -- --help` for details.
 ## Development
 
 ```sh
-npm test          # vitest, no network: the Monzo API is faked
+npm test          # vitest, no network: the Monzo API is faked; database tests are skipped
+npm run test:db   # also runs the Postgres tests (TEST_DATABASE_URL, default: mymonzo_test on the compose DB;
+                  # its public schema is wiped, so point it at a throwaway database)
 npm run typecheck
 npm run build     # compiles to dist/; then `npm start` runs the server
 ```
@@ -135,6 +226,8 @@ Layout:
 src/monzo/      API client, OAuth, types, transaction helpers
 src/handlers/   webhook dispatcher and built-in handlers
 src/server/     webhook HTTP server and verification
+src/db/         Postgres schema, migrations, repository and API sync
+src/mcp/        MCP server exposing the database to agents
 src/store/      token persistence
 src/cli.ts      command line entry point
 ```

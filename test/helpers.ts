@@ -59,6 +59,9 @@ export function config(overrides: Partial<AppConfig> = {}): AppConfig {
     accountId: undefined,
     spendAlertThresholdPence: 5000,
     feedImageUrl: "https://example.test/icon.png",
+    databaseUrl: undefined,
+    syncIntervalMinutes: 0,
+    syncReconcileDays: 14,
     ...overrides,
   };
 }

@@ -16,6 +16,12 @@ export interface AppConfig {
   spendAlertThresholdPence: number;
   /** Image shown on feed items. */
   feedImageUrl: string;
+  /** Postgres connection string. When set, transactions are stored in the database. */
+  databaseUrl: string | undefined;
+  /** How often `serve` re-syncs from the API (minutes). 0 disables the periodic sync. */
+  syncIntervalMinutes: number;
+  /** How many days back each periodic sync re-reads, to pick up settlements and edits. */
+  syncReconcileDays: number;
 }
 
 /** Load `.env` from the working directory (if present) without overriding real env vars. */
@@ -44,6 +50,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     accountId: env.MONZO_ACCOUNT_ID || undefined,
     spendAlertThresholdPence: Number(env.SPEND_ALERT_THRESHOLD_PENCE ?? 5000),
     feedImageUrl: env.FEED_IMAGE_URL ?? "https://www.gravatar.com/avatar/?d=identicon&s=128",
+    databaseUrl: env.DATABASE_URL || undefined,
+    syncIntervalMinutes: Number(env.SYNC_INTERVAL_MINUTES ?? 15),
+    syncReconcileDays: Number(env.SYNC_RECONCILE_DAYS ?? 14),
   };
 }
 
