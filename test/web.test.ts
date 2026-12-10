@@ -263,6 +263,15 @@ describe("web server", () => {
       expect(ok.status).toBe(200);
       const body = (await ok.json()) as any;
       expect(body.result.tools.map((t: { name: string }) => t.name)).toContain("search_transactions");
+
+      // Claude's custom connectors reserve Authorization, so the token also works as X-API-Key.
+      const viaKey = (key: string) => fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "X-API-Key": key },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      expect((await viaKey("wrong")).status).toBe(401);
+      expect((await viaKey("agent-secret")).status).toBe(200);
     });
   });
 });

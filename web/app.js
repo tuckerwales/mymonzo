@@ -1111,6 +1111,7 @@ function settingsView() {
         : h("p", { class: "small", text: "Set DATABASE_URL on the server to store transactions." }));
 
     const addCommand = (token) => `claude mcp add --transport http mymonzo ${st.agent.mcp_url} \\\n  --header "Authorization: Bearer ${token}"`;
+    const connectorHelp = h("p", { class: "small muted", text: `In Claude (Settings, Connectors, Add custom connector), use ${st.agent.mcp_url} as the URL and add a request header named x-api-key with the token as its value.` });
     const agentCard = h("div", { class: "card" },
       h("h2", { text: "Agent access (MCP)" }),
       h("p", { class: "sub", text: "Let AI agents query your transactions, read-only, over the network." }),
@@ -1123,6 +1124,7 @@ function settingsView() {
             copyable(newAgentToken),
             h("p", { class: "small muted", text: "Add it to Claude Code:" }),
             copyable(addCommand(newAgentToken)),
+            connectorHelp,
           ]
           : st.agent.mcp_enabled
             ? [
@@ -1131,6 +1133,7 @@ function settingsView() {
               h("pre", { class: "code", text: st.agent.mcp_url }),
               h("p", { class: "small muted", text: "Add it to Claude Code:" }),
               h("pre", { class: "code", text: addCommand("<your token>") }),
+              connectorHelp,
             ]
             : h("div", { class: "status", text: "Off" }),
       st.agent.available && st.locked.agent_token

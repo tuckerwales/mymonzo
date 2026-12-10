@@ -8,7 +8,9 @@ export const MCP_PATH = "/mcp";
 
 /**
  * The agent tools over MCP's Streamable HTTP transport, so agents anywhere can use the database.
- * Stateless: each request gets its own server. Requires `Authorization: Bearer <token>`.
+ * Stateless: each request gets its own server. Requires `Authorization: Bearer <token>`, or the
+ * token in `X-API-Key` for clients that keep Authorization for themselves (Claude's custom
+ * connectors, which reserve it for OAuth).
  * Both are read per request, so the token can be created or removed from the Settings page;
  * with no token the endpoint does not exist.
  */
@@ -18,10 +20,11 @@ export function createMcpRoute(tools: () => AgentTools, token: () => string | un
     const expected = token();
     if (!expected) return false;
     const header = String(req.headers.authorization ?? "");
-    const given = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
-    if (!given || !safeEqual(given, expected)) {
+    const bearer = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+    const apiKey = String(req.headers["x-api-key"] ?? "").trim();
+    if (![bearer, apiKey].some((given) => given && safeEqual(given, expected))) {
       res.setHeader("WWW-Authenticate", 'Bearer realm="mymonzo"');
-      send(res, 401, { error: "Missing or wrong bearer token" });
+      send(res, 401, { error: "Missing or wrong token: send it as Authorization: Bearer <token> or X-API-Key: <token>" });
       return true;
     }
     if (req.method !== "POST") {

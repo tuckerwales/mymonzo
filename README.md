@@ -226,6 +226,10 @@ claude mcp add --transport http mymonzo https://money.example.com/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
+To add it to Claude on the web, desktop or mobile, go to **Settings > Connectors > Add custom connector**, use
+`https://money.example.com/mcp` as the URL, and add a request header named `x-api-key` with the token as its value.
+(Claude keeps the `Authorization` header for its own sign-in, so the endpoint accepts the token in either header.)
+
 **New token** replaces it (agents using the old one stop working) and **Turn off** removes the endpoint.
 
 ## Configuration
