@@ -1,0 +1,28 @@
+{
+  "name": "mymonzo",
+  "version": "0.1.0",
+  "description": "Personal integration with the Monzo developer API: transaction webhooks, feed items, pots and more.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "mymonzo": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "tsx watch src/cli.ts serve",
+    "serve": "tsx src/cli.ts serve",
+    "cli": "tsx src/cli.ts",
+    "start": "node dist/cli.js serve",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}
