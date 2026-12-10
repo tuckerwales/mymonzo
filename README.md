@@ -7,10 +7,7 @@
 dashboard over it, lets AI agents answer questions about your money (read-only), and runs your own code on every
 payment.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
-  <img alt="The mymonzo overview: combined balance, spending per day, spending by category and merchant, recent activity and pots" src="docs/screenshots/overview-light.png">
-</picture>
+<img alt="The mymonzo overview: combined balance, spending per day, spending by category and merchant, recent activity and pots" src="docs/screenshots/overview-light.png">
 
 <p align="center"><sub>Screenshots use made-up data from <a href="#try-the-demo">the demo</a>.</sub></p>
 
@@ -40,9 +37,9 @@ built-in `fetch` and `node:http`.
 
 | Transactions | Transaction details |
 | --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/transactions-dark.png"><img alt="Transactions grouped by day, with search and filters" src="docs/screenshots/transactions-light.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/detail-dark.png"><img alt="A transaction's details: amount, status, category, notes, location and the raw API data" src="docs/screenshots/detail-light.png"></picture> |
+| <img alt="Transactions grouped by day, with search and filters" src="docs/screenshots/transactions-dark.png"> | <img alt="A transaction's details: amount, status, category, notes, location and the raw API data" src="docs/screenshots/detail-light.png"> |
 | **Settings** | **On your phone** |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png"><img alt="Settings: Monzo connection, webhooks, sync status, history import and agent access" src="docs/screenshots/settings-light.png"></picture> | <img alt="The overview on a phone" src="docs/screenshots/mobile-light.png" width="300"> |
+| <img alt="Settings: Monzo connection, webhooks, sync status, history import and agent access" src="docs/screenshots/settings-light.png"> | <img alt="The overview on a phone" src="docs/screenshots/mobile-light.png" width="300"> |
 
 ## How it works
 
