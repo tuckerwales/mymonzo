@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { OAuthClientConfig } from "./monzo/oauth.js";
 
 export interface AppConfig {
+  /** Client ID and secret are empty until set (by environment variables or the setup wizard). */
   oauth: OAuthClientConfig;
   port: number;
   /** Public HTTPS base URL that Monzo can reach, e.g. an ngrok/cloudflared tunnel. */
@@ -10,6 +11,8 @@ export interface AppConfig {
   /** Random secret embedded in the webhook path, since Monzo does not sign webhook requests. */
   webhookSecret: string | undefined;
   tokenFile: string;
+  /** Settings saved by the setup wizard. Default: settings.json next to the token file. */
+  settingsFile: string;
   /**
    * Restrict everything (sync, webhooks, handlers) to these accounts. Default: every open account
    * whose type is in `accountTypes`, so a personal and a joint account both work out of the box.
@@ -44,12 +47,6 @@ export function loadDotEnv(path = ".env"): void {
   if (existsSync(path)) process.loadEnvFile(path);
 }
 
-function required(env: NodeJS.ProcessEnv, name: string): string {
-  const value = env[name];
-  if (!value) throw new Error(`Missing required environment variable ${name}. See .env.example.`);
-  return value;
-}
-
 function list(value: string | undefined): string[] | undefined {
   const items = (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   return items.length ? items : undefined;
@@ -57,16 +54,18 @@ function list(value: string | undefined): string[] | undefined {
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const port = Number(env.PORT ?? 3000);
+  const tokenFile = resolve(env.TOKEN_FILE ?? ".data/tokens.json");
   return {
     oauth: {
-      clientId: required(env, "MONZO_CLIENT_ID"),
-      clientSecret: required(env, "MONZO_CLIENT_SECRET"),
+      clientId: env.MONZO_CLIENT_ID ?? "",
+      clientSecret: env.MONZO_CLIENT_SECRET ?? "",
       redirectUri: env.MONZO_REDIRECT_URI ?? "http://localhost:8765/oauth/callback",
     },
     port,
     publicBaseUrl: env.PUBLIC_BASE_URL?.replace(/\/+$/, "") || undefined,
     webhookSecret: env.WEBHOOK_SECRET || undefined,
-    tokenFile: resolve(env.TOKEN_FILE ?? ".data/tokens.json"),
+    tokenFile,
+    settingsFile: resolve(env.SETTINGS_FILE ?? join(dirname(tokenFile), "settings.json")),
     accountIds: list(env.MONZO_ACCOUNT_IDS || env.MONZO_ACCOUNT_ID),
     accountTypes: list(env.MONZO_ACCOUNT_TYPES) ?? ["uk_retail", "uk_retail_joint"],
     spendAlertThresholdPence: Number(env.SPEND_ALERT_THRESHOLD_PENCE ?? 5000),
@@ -88,6 +87,6 @@ export function webhookPath(secret: string): string {
 
 export function webhookUrl(config: AppConfig): string {
   if (!config.publicBaseUrl) throw new Error("PUBLIC_BASE_URL must be set to register a webhook.");
-  if (!config.webhookSecret) throw new Error("WEBHOOK_SECRET must be set to register a webhook.");
+  if (!config.webhookSecret) throw new Error("No webhook secret yet: start the server once (it creates one) or set WEBHOOK_SECRET.");
   return `${config.publicBaseUrl}${webhookPath(config.webhookSecret)}`;
 }

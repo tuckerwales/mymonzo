@@ -8,14 +8,18 @@ export const MCP_PATH = "/mcp";
 
 /**
  * The agent tools over MCP's Streamable HTTP transport, so agents anywhere can use the database.
- * Stateless: each request gets its own server. Requires `Authorization: Bearer <AGENT_API_TOKEN>`.
+ * Stateless: each request gets its own server. Requires `Authorization: Bearer <token>`.
+ * Both are read per request, so the token can be created or removed from the Settings page;
+ * with no token the endpoint does not exist.
  */
-export function createMcpRoute(tools: AgentTools, token: string): RouteHandler {
+export function createMcpRoute(tools: () => AgentTools, token: () => string | undefined): RouteHandler {
   return async (req, res, url) => {
     if (url.pathname !== MCP_PATH) return false;
+    const expected = token();
+    if (!expected) return false;
     const header = String(req.headers.authorization ?? "");
     const given = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
-    if (!given || !safeEqual(given, token)) {
+    if (!given || !safeEqual(given, expected)) {
       res.setHeader("WWW-Authenticate", 'Bearer realm="mymonzo"');
       send(res, 401, { error: "Missing or wrong bearer token" });
       return true;
@@ -32,7 +36,7 @@ export function createMcpRoute(tools: AgentTools, token: string): RouteHandler {
       send(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: "Parse error" }, id: null });
       return true;
     }
-    const server = createMcpServer(tools);
+    const server = createMcpServer(tools());
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       void transport.close();

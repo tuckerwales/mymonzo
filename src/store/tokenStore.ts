@@ -1,10 +1,12 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { TokenSet } from "../monzo/types.js";
 
 export interface TokenStore {
   load(): Promise<TokenSet | undefined>;
   save(tokens: TokenSet): Promise<void>;
+  /** Forget the tokens (e.g. after switching to a different Monzo client). */
+  clear(): Promise<void>;
 }
 
 /** Persists tokens as JSON on disk with owner-only permissions. Writes are atomic. */
@@ -26,6 +28,10 @@ export class FileTokenStore implements TokenStore {
     await writeFile(tmp, JSON.stringify(tokens, null, 2), { mode: 0o600 });
     await rename(tmp, this.path);
   }
+
+  async clear(): Promise<void> {
+    await rm(this.path, { force: true });
+  }
 }
 
 export class MemoryTokenStore implements TokenStore {
@@ -35,5 +41,8 @@ export class MemoryTokenStore implements TokenStore {
   }
   async save(tokens: TokenSet) {
     this.tokens = tokens;
+  }
+  async clear() {
+    this.tokens = undefined;
   }
 }

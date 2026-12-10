@@ -16,6 +16,7 @@ import type { MonzoClient } from "./monzo/client.js";
 import { MonzoApiError, NotAuthenticatedError } from "./monzo/errors.js";
 import { counterpartyName } from "./monzo/transactions.js";
 import { accountLabel, ensureWebhooks, resolveAccounts } from "./monzo/accounts.js";
+import { InstanceSettings, SettingsFile } from "./settings.js";
 import { FileTokenStore } from "./store/tokenStore.js";
 
 const HELP = `mymonzo: personal Monzo API integration
@@ -60,10 +61,11 @@ Database (needs DATABASE_URL)
   db status                     Show what is stored and when it was last synced
 
 Server
-  serve [--register]            Run the webhook receiver (optionally sync the webhook first).
+  serve [--register]            Run the web interface and webhook receiver (optionally sync the
+                                webhook first). On first start, open it in a browser to set up.
                                 With DATABASE_URL set it also stores every transaction and re-syncs
                                 every SYNC_INTERVAL_MINUTES
-  secret                        Generate a random WEBHOOK_SECRET
+  secret                        Generate a random secret
 
 Global options
   --account <id>                Act on this account only. Single-account commands (balance,
@@ -110,6 +112,17 @@ async function main(argv: string[]): Promise<void> {
 
   loadDotEnv();
   const config = loadConfig();
+  // Fill in what the setup wizard saved. Commands that need the webhook secret create one if missing.
+  const settings = await InstanceSettings.open(config, new SettingsFile(config.settingsFile), {
+    generate: command === "serve" || command === "webhooks",
+  });
+  const needsClient = !["serve", "db", "secret"].includes(command);
+  if (needsClient && !settings.hasMonzoClient) {
+    throw new Error(
+      "No Monzo API client is set up yet. Run `npm run serve` and open the web interface to set it up,\n" +
+        "or set MONZO_CLIENT_ID and MONZO_CLIENT_SECRET (see .env.example).",
+    );
+  }
   const tokenStore = new FileTokenStore(config.tokenFile);
   const monzo = createMonzoClient(config, tokenStore);
   const account = () => resolveAccountId(monzo, config, values.account);
@@ -329,12 +342,12 @@ async function main(argv: string[]): Promise<void> {
       }
     }
     case "serve": {
-      const { server, pool, scheduler, auth, close } = createApp({ config, log: consoleLogger, tokenStore });
+      const { server, pool, scheduler, close } = await createApp({ config, settings, log: consoleLogger, tokenStore });
       if (pool) {
         const applied = await migrate(pool);
         if (applied.length) consoleLogger.info("applied database migrations", { applied });
       }
-      if (values.register) {
+      if (values.register && settings.hasMonzoClient) {
         // Not fatal: on a fresh server you connect Monzo from the web interface first.
         try {
           const accounts = await resolveAccounts(monzo, config);
@@ -346,11 +359,21 @@ async function main(argv: string[]): Promise<void> {
         }
       }
       await new Promise<void>((resolve) => server.listen(config.port, resolve));
+      const webUrl = config.publicBaseUrl ?? `http://localhost:${config.port}`;
       consoleLogger.info("listening", {
         port: config.port,
-        web: auth ? (config.publicBaseUrl ?? `http://localhost:${config.port}`) : "disabled (set WEB_PASSWORD)",
-        mcp: config.agentApiToken ? "/mcp" : "disabled (set AGENT_API_TOKEN)",
+        web: webUrl,
+        mcp: config.agentApiToken ? "/mcp" : "disabled (turn it on in Settings)",
       });
+      const setupCode = settings.pendingSetupCode;
+      if (setupCode) {
+        consoleLogger.warn("setup needed: open the web interface and enter this setup code to choose a password", {
+          url: webUrl,
+          setup_code: setupCode,
+        });
+      } else if (!settings.hasMonzoClient) {
+        consoleLogger.warn("no Monzo client yet: log in to the web interface to finish setup", { url: webUrl });
+      }
       if (pool) scheduler?.start();
       const shutdown = () => {
         consoleLogger.info("shutting down");

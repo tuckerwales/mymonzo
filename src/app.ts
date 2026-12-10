@@ -11,14 +11,20 @@ import { AgentTools } from "./mcp/tools.js";
 import { resolveAccounts } from "./monzo/accounts.js";
 import { MonzoClient } from "./monzo/client.js";
 import { createWebhookServer, verifyViaApi, type RouteHandler } from "./server/webhookServer.js";
+import { InstanceSettings, MemorySettingsFile } from "./settings.js";
 import { FileTokenStore, type TokenStore } from "./store/tokenStore.js";
-import { WebAuth, deriveSessionSecret } from "./web/auth.js";
+import { WebAuth } from "./web/auth.js";
 import { createMcpRoute } from "./web/mcpHttp.js";
 import { DashboardQueries } from "./web/queries.js";
 import { createWebRoutes } from "./web/routes.js";
 
 export interface AppOptions {
   config: AppConfig;
+  /**
+   * Settings from the setup wizard, already loaded into `config` (see InstanceSettings.open).
+   * Default: none saved, so everything comes from `config` (tests).
+   */
+  settings?: InstanceSettings;
   log: Logger;
   tokenStore?: TokenStore;
   transactionHandlers?: TransactionHandler[];
@@ -35,8 +41,9 @@ export function createMonzoClient(config: AppConfig, tokenStore: TokenStore = ne
   return new MonzoClient({ tokenStore, oauth: config.oauth });
 }
 
-export function createApp(opts: AppOptions) {
+export async function createApp(opts: AppOptions) {
   const { config, log } = opts;
+  const settings = opts.settings ?? (await InstanceSettings.open(config, new MemorySettingsFile()));
   const tokenStore = opts.tokenStore ?? new FileTokenStore(config.tokenFile);
   const monzo = createMonzoClient(config, tokenStore);
   const pool = opts.pool ?? (config.databaseUrl ? createPool(config.databaseUrl, { max: 10 }) : undefined);
@@ -61,24 +68,29 @@ export function createApp(opts: AppOptions) {
 
   const hub = pool ? new NotificationHub(pool, log) : undefined;
 
-  // Agents get their own read-only pool (ideally on a read-only role via AGENT_DATABASE_URL).
+  // Agents get their own read-only pool (ideally on a read-only role via AGENT_DATABASE_URL),
+  // created on first use: the token can be turned on from the Settings page at any time.
   const agentUrl = config.agentDatabaseUrl ?? config.databaseUrl;
-  const agentPool = config.agentApiToken && agentUrl ? createPool(agentUrl, { readOnly: true, applicationName: "mymonzo-mcp" }) : undefined;
+  let agentPool: Pool | undefined;
+  let agentTools: AgentTools | undefined;
+  const getAgentTools = () => {
+    agentPool ??= createPool(agentUrl!, { readOnly: true, applicationName: "mymonzo-mcp" });
+    return (agentTools ??= new AgentTools(agentPool));
+  };
 
-  const auth = config.webPassword
-    ? new WebAuth({
-        password: config.webPassword,
-        secret: config.sessionSecret ?? deriveSessionSecret(config.webPassword, config.webhookSecret),
-        secureCookies: config.publicBaseUrl?.startsWith("https://") ?? false,
-        trustProxy: config.trustProxy,
-      })
-    : undefined;
+  const auth = new WebAuth({
+    checkPassword: (password) => settings.checkPassword(password),
+    secret: () => settings.sessionSecret(),
+    secureCookies: config.publicBaseUrl?.startsWith("https://") ?? false,
+    trustProxy: config.trustProxy,
+  });
 
   const routes: RouteHandler[] = [];
-  if (agentPool) routes.push(createMcpRoute(new AgentTools(agentPool), config.agentApiToken!));
+  if (agentUrl) routes.push(createMcpRoute(getAgentTools, () => config.agentApiToken));
   routes.push(
     createWebRoutes({
       config,
+      settings,
       auth,
       monzo,
       tokenStore,
@@ -88,11 +100,11 @@ export function createApp(opts: AppOptions) {
       scheduler,
       hub,
       staticDir: opts.staticDir,
-      mcpEnabled: Boolean(agentPool),
+      mcpAvailable: Boolean(agentUrl),
     }),
   );
 
-  if (!config.webhookSecret) throw new Error("WEBHOOK_SECRET must be set to run the server.");
+  if (!config.webhookSecret) throw new Error("No webhook secret: set WEBHOOK_SECRET, or open the settings with { generate: true }.");
   const server = createWebhookServer({
     dispatcher,
     webhookSecret: config.webhookSecret,
@@ -108,5 +120,5 @@ export function createApp(opts: AppOptions) {
     await pool?.end();
   }
 
-  return { monzo, dispatcher, server, pool, repo, scheduler, hub, auth, tokenStore, close };
+  return { monzo, dispatcher, server, pool, repo, scheduler, hub, auth, settings, tokenStore, close };
 }

@@ -28,7 +28,7 @@ export class MonzoApiError extends Error {
 }
 
 export class NotAuthenticatedError extends Error {
-  constructor(message = "Not authenticated with Monzo. Run `npm run cli -- login` first.") {
+  constructor(message = "Not connected to Monzo yet. Connect it from the web interface (or run `npm run cli -- login`).") {
     super(message);
     this.name = "NotAuthenticatedError";
   }

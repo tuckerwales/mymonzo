@@ -21,7 +21,7 @@ import { createWebRoutes, filtersFromQuery } from "../src/web/routes.js";
 import { ACCOUNTS, config, fakeFetch, route, tokens, transaction } from "./helpers.js";
 
 describe("WebAuth", () => {
-  const auth = new WebAuth({ password: "hunter2", secret: "k", secureCookies: true });
+  const auth = new WebAuth({ checkPassword: (p) => p === "hunter2", secret: "k", secureCookies: true });
   const req = (cookie?: string) => ({ headers: { cookie }, socket: { remoteAddress: "1.2.3.4" } }) as never;
 
   it("issues sessions that verify, expire and resist tampering", () => {
@@ -31,15 +31,15 @@ describe("WebAuth", () => {
     expect(auth.isAuthenticated(req(`${SESSION_COOKIE}=${encodeURIComponent(value)}`), now + 31 * 86400_000)).toBe(false);
     const forged = value.replace(/^\d+/, String(now + 365 * 86400_000));
     expect(auth.isAuthenticated(req(`${SESSION_COOKIE}=${encodeURIComponent(forged)}`), now)).toBe(false);
-    expect(new WebAuth({ password: "hunter2", secret: "other", secureCookies: false }).isAuthenticated(req(`${SESSION_COOKIE}=${encodeURIComponent(value)}`), now)).toBe(false);
+    expect(new WebAuth({ checkPassword: () => true, secret: "other", secureCookies: false }).isAuthenticated(req(`${SESSION_COOKIE}=${encodeURIComponent(value)}`), now)).toBe(false);
     expect(auth.sessionCookie()).toMatch(/HttpOnly; SameSite=Lax; Max-Age=\d+; Secure$/);
   });
 
-  it("locks a client out after 10 wrong passwords", () => {
-    const a = new WebAuth({ password: "right", secret: "k", secureCookies: false });
-    for (let i = 0; i < 10; i++) expect(a.attemptLogin(req(), "wrong", 0)).toBe("wrong");
-    expect(a.attemptLogin(req(), "right", 1)).toBe("locked");
-    expect(a.attemptLogin(req(), "right", 16 * 60_000)).toBe("ok");
+  it("locks a client out after 10 wrong passwords", async () => {
+    const a = new WebAuth({ checkPassword: async (p) => p === "right", secret: "k", secureCookies: false });
+    for (let i = 0; i < 10; i++) expect(await a.attemptLogin(req(), "wrong", 0)).toBe("wrong");
+    expect(await a.attemptLogin(req(), "right", 1)).toBe("locked");
+    expect(await a.attemptLogin(req(), "right", 16 * 60_000)).toBe("ok");
   });
 });
 
@@ -92,9 +92,9 @@ describe("web server", () => {
     });
     const tokenStore = new MemoryTokenStore(opts.signedIn === false ? undefined : tokens());
     const monzo = new MonzoClient({ tokenStore, oauth: cfg.oauth });
-    const auth = new WebAuth({ password: "pw", secret: "k", secureCookies: false });
+    const auth = new WebAuth({ checkPassword: (p) => p === "pw", secret: "k", secureCookies: false });
     const routes = [];
-    if (opts.mcp && pool) routes.push(createMcpRoute(new AgentTools(pool), "agent-secret"));
+    if (opts.mcp && pool) routes.push(createMcpRoute(() => new AgentTools(pool!), () => "agent-secret"));
     routes.push(createWebRoutes({
       config: cfg, auth, monzo, tokenStore, log: silentLogger, staticDir,
       queries: opts.db && pool ? new DashboardQueries(pool) : undefined,
@@ -161,7 +161,7 @@ describe("web server", () => {
     });
     const status = (await (await fetch(`${base}/api/status`, { headers: { cookie } })).json()) as any;
     expect(status.monzo.state).toBe("needs_approval");
-    expect(status.oauth.ready).toBe(true);
+    expect(status.oauth).toMatchObject({ configured: true, redirect_uri: "https://money.example/oauth/callback" });
 
     const res = await fetch(`${base}/api/webhook`, { method: "POST", headers: { cookie, "Content-Type": "application/json" } });
     expect(res.status).toBe(500);

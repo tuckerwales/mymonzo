@@ -27,9 +27,13 @@ export function parseCookies(header: string | undefined): Record<string, string>
 }
 
 export interface WebAuthOptions {
-  password: string;
-  /** HMAC key for session cookies. Changing it (or the password, when derived) logs everyone out. */
-  secret: string;
+  /** Checks a password: the fixed WEB_PASSWORD, or the hash saved by the setup wizard. */
+  checkPassword: (password: string) => boolean | Promise<boolean>;
+  /**
+   * HMAC key for session cookies, read on every use so it can change at runtime.
+   * Changing it (or the password, when derived from it) logs everyone out.
+   */
+  secret: string | (() => string);
   /** Set the Secure flag (when served over HTTPS). */
   secureCookies: boolean;
   sessionTtlMs?: number;
@@ -50,7 +54,8 @@ export class WebAuth {
   }
 
   private sign(payload: string): string {
-    return createHmac("sha256", this.opts.secret).update(payload).digest("base64url");
+    const secret = typeof this.opts.secret === "function" ? this.opts.secret() : this.opts.secret;
+    return createHmac("sha256", secret).update(payload).digest("base64url");
   }
 
   /** Short-lived signed value, e.g. the OAuth state. */
@@ -101,7 +106,12 @@ export class WebAuth {
   }
 
   /** Check a password, limiting each client to 10 wrong guesses per 15 minutes. */
-  attemptLogin(req: IncomingMessage, password: string, now = Date.now()): "ok" | "wrong" | "locked" {
+  attemptLogin(req: IncomingMessage, password: string, now = Date.now()): Promise<"ok" | "wrong" | "locked"> {
+    return this.attempt(req, () => this.opts.checkPassword(password), now);
+  }
+
+  /** Run a secret check (password, setup code) under the same per-client limit of 10 wrong guesses per 15 minutes. */
+  async attempt(req: IncomingMessage, check: () => boolean | Promise<boolean>, now = Date.now()): Promise<"ok" | "wrong" | "locked"> {
     const ip = this.clientAddress(req);
     let entry = this.failures.get(ip);
     if (entry && entry.resetAt < now) {
@@ -109,10 +119,11 @@ export class WebAuth {
       entry = undefined;
     }
     if (entry && entry.count >= 10) return "locked";
-    if (safeEqual(password, this.opts.password)) {
+    if (await check()) {
       this.failures.delete(ip);
       return "ok";
     }
+    entry = this.failures.get(ip);
     if (entry) entry.count++;
     else this.failures.set(ip, { count: 1, resetAt: now + 15 * 60_000 });
     if (this.failures.size > 10_000) this.failures.clear();
@@ -120,7 +131,10 @@ export class WebAuth {
   }
 }
 
-/** Derive a session key from the password and webhook secret when SESSION_SECRET is not set. */
+/**
+ * Derive a session key when SESSION_SECRET is not set, from the password (or its stored hash)
+ * and the webhook secret, so changing the password logs everyone out.
+ */
 export function deriveSessionSecret(password: string, webhookSecret: string | undefined): string {
   return createHash("sha256").update(`mymonzo-session\0${password}\0${webhookSecret ?? ""}`).digest("base64url");
 }

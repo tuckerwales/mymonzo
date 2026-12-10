@@ -299,7 +299,7 @@ export class MonzoClient {
     if (Date.now() < tokens.expires_at - this.refreshSkewMs) return tokens;
     if (!tokens.refresh_token || !this.opts.oauth) {
       throw new NotAuthenticatedError(
-        "Monzo access token has expired and cannot be refreshed. Run `npm run cli -- login` again.",
+        "Monzo access token has expired and cannot be refreshed. Connect Monzo again from Settings in the web interface (or run `npm run cli -- login`).",
       );
     }
     return this.refresh(tokens);
