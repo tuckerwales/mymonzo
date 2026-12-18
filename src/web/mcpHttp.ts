@@ -2,7 +2,6 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { createMcpServer } from "../mcp/server.js";
 import type { AgentTools } from "../mcp/tools.js";
 import { readBody, send, type RouteHandler } from "../server/webhookServer.js";
-import { safeEqual } from "./auth.js";
 
 export const MCP_PATH = "/mcp";
 
@@ -11,18 +10,24 @@ export const MCP_PATH = "/mcp";
  * Stateless: each request gets its own server. Requires `Authorization: Bearer <token>`, or the
  * token in `X-API-Key` for clients that keep Authorization for themselves (Claude's custom
  * connectors, which reserve it for OAuth).
- * Both are read per request, so the token can be created or removed from the Settings page;
- * with no token the endpoint does not exist.
+ * Any of several tokens works (one per client), checked per request, so tokens can be made and
+ * revoked from the Settings page; with no tokens the endpoint does not exist.
  */
-export function createMcpRoute(tools: () => AgentTools, token: () => string | undefined): RouteHandler {
+export interface McpAccess {
+  /** Whether any token exists. */
+  readonly agentEnabled: boolean;
+  /** The id of the token that matches, or undefined. */
+  verifyAgentToken(token: string): string | undefined;
+}
+
+export function createMcpRoute(tools: () => AgentTools, access: McpAccess): RouteHandler {
   return async (req, res, url) => {
     if (url.pathname !== MCP_PATH) return false;
-    const expected = token();
-    if (!expected) return false;
+    if (!access.agentEnabled) return false;
     const header = String(req.headers.authorization ?? "");
     const bearer = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
     const apiKey = String(req.headers["x-api-key"] ?? "").trim();
-    if (![bearer, apiKey].some((given) => given && safeEqual(given, expected))) {
+    if (![bearer, apiKey].some((given) => given && access.verifyAgentToken(given))) {
       res.setHeader("WWW-Authenticate", 'Bearer realm="mymonzo"');
       send(res, 401, { error: "Missing or wrong token: send it as Authorization: Bearer <token> or X-API-Key: <token>" });
       return true;

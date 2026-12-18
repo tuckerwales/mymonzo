@@ -363,7 +363,7 @@ async function main(argv: string[]): Promise<void> {
       consoleLogger.info("listening", {
         port: config.port,
         web: webUrl,
-        mcp: config.agentApiToken ? "/mcp" : "disabled (turn it on in Settings)",
+        mcp: settings.agentEnabled ? "/mcp" : "disabled (turn it on in Settings)",
       });
       const setupCode = settings.pendingSetupCode;
       if (setupCode) {

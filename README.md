@@ -228,8 +228,8 @@ endpoint stays protected by its secret path and API verification.
 
 ### Agents on a deployed server
 
-Under **Settings > Agent access**, press **Turn on**. The page shows a token once, and the command to add the
-read-only MCP tools at `https://<domain>/mcp` to Claude Code:
+Under **Settings > Agent access**, give the token a name (e.g. "Claude Code on laptop") and press **Turn on**. The
+page shows the token once, and the command to add the read-only MCP tools at `https://<domain>/mcp` to Claude Code:
 
 ```sh
 claude mcp add --transport http mymonzo https://money.example.com/mcp \
@@ -240,7 +240,9 @@ To add it to Claude on the web, desktop or mobile, go to **Settings > Connectors
 `https://money.example.com/mcp` as the URL, and add a request header named `x-api-key` with the token as its value.
 (Claude keeps the `Authorization` header for its own sign-in, so the endpoint accepts the token in either header.)
 
-**New token** replaces it (agents using the old one stop working) and **Turn off** removes the endpoint.
+Make one token per client with **Add token**, so each can be revoked on its own. The list shows each token's name,
+its last four characters, and when it was last used. **Revoke** stops that one client at once; with no tokens left
+the endpoint is gone. Only a hash of each token is saved, so `settings.json` can't be used to connect.
 
 ## Configuration
 
@@ -290,7 +292,7 @@ directory (real environment variables win); the Docker deployment reads `deploy/
 | --- | --- | --- |
 | `WEB_PASSWORD` | from setup | Password for the web interface |
 | `SESSION_SECRET` | derived | Key for signing session cookies. Default: derived from the password and the webhook secret |
-| `AGENT_API_TOKEN` | from Settings (off) | Bearer token for the MCP endpoint at `/mcp` |
+| `AGENT_API_TOKEN` | unset | An extra bearer token for the MCP endpoint at `/mcp`, alongside any made in Settings |
 | `TRUST_PROXY` | unset | Set to `1` behind a reverse proxy, so login rate limiting uses `X-Forwarded-For` (and, without `PUBLIC_BASE_URL`, the redirect URL uses `X-Forwarded-Proto` and `-Host`) |
 
 ## Receiving transaction webhooks
