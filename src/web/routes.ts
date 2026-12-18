@@ -348,8 +348,11 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
         sync_interval_minutes: config.syncIntervalMinutes,
         agent: {
           available: Boolean(deps.mcpAvailable),
-          mcp_enabled: Boolean(deps.mcpAvailable && config.agentApiToken),
+          mcp_enabled: Boolean(deps.mcpAvailable && (deps.settings?.agentEnabled ?? config.agentApiToken)),
           mcp_url: `${publicOrigin(req) ?? ""}/mcp`,
+          tokens: deps.settings?.listAgentTokens() ?? [],
+          /** Tokens can be made and revoked here (not when settings come only from the environment). */
+          manageable: Boolean(deps.settings),
         },
       });
       return true;
@@ -387,13 +390,29 @@ export function createWebRoutes(deps: WebDeps): RouteHandler {
       json(res, 200, { ok: true }, { "Set-Cookie": auth.sessionCookie() });
       return true;
     }
-    if (pathname === "/api/settings/agent-token" && (method === "POST" || method === "DELETE")) {
+    if (pathname === "/api/settings/agent-tokens" || pathname.startsWith("/api/settings/agent-tokens/")) {
       if (!deps.settings) return json(res, 409, { error: "Settings can't be changed here." }), true;
       if (!deps.mcpAvailable) return json(res, 503, { error: "Agent access needs the database." }), true;
-      const token = await deps.settings.setAgentToken(method === "POST");
-      log.info(token ? "agent token created" : "agent access turned off");
-      json(res, 200, { ok: true, token: token ?? null });
-      return true;
+      const settings = deps.settings;
+      const id = pathname === "/api/settings/agent-tokens" ? undefined : decodeURIComponent(pathname.slice("/api/settings/agent-tokens/".length));
+      if (!id && method === "GET") return json(res, 200, { tokens: settings.listAgentTokens() }), true;
+      if (!id && method === "POST") {
+        const body = await readJson(req);
+        const { token, info } = await settings.createAgentToken(String(body.name ?? ""));
+        log.info("agent token created", { id: info.id, name: info.name });
+        return json(res, 200, { ok: true, token, ...info }), true;
+      }
+      if (!id && method === "DELETE") {
+        await settings.revokeAllAgentTokens();
+        log.info("agent tokens revoked", { all: true });
+        return json(res, 200, { ok: true }), true;
+      }
+      if (id && method === "DELETE") {
+        if (!(await settings.revokeAgentToken(id))) return json(res, 404, { error: "No such token." }), true;
+        log.info("agent token revoked", { id });
+        return json(res, 200, { ok: true }), true;
+      }
+      return json(res, 405, { error: "Method not allowed" }), true;
     }
 
     const queries = deps.queries;

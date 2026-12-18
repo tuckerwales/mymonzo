@@ -1112,48 +1112,78 @@ function settingsView() {
 
     const addCommand = (token) => `claude mcp add --transport http mymonzo ${st.agent.mcp_url} \\\n  --header "Authorization: Bearer ${token}"`;
     const connectorHelp = h("p", { class: "small muted", text: `In Claude (Settings, Connectors, Add custom connector), use ${st.agent.mcp_url} as the URL and add a request header named x-api-key with the token as its value.` });
+    const tokenRows = (st.agent.tokens ?? []).map((t) => h("li", { class: "token-row" },
+      h("div", { class: "token-meta" },
+        h("strong", { text: t.name }),
+        h("span", { class: "small muted" }, h("code", { text: `…${t.hint}` }),
+          t.from_env
+            ? " · set by AGENT_API_TOKEN on the server"
+            : ` · made ${relativeTime(t.created_at)} · last used ${relativeTime(t.last_used_at)}`)),
+      t.from_env
+        ? null
+        : action("Revoke", async () => {
+          if (!confirm(`Revoke “${t.name}”? Agents using it stop working.`)) return;
+          await api(`/api/settings/agent-tokens/${encodeURIComponent(t.id)}`, { method: "DELETE" });
+          if (newAgentToken?.id === t.id) newAgentToken = null;
+          await load();
+        }, "btn ghost small-btn")));
+
+    const newTokenForm = (() => {
+      const name = h("input", { class: "input", type: "text", maxlength: "60", "aria-label": "Token name", placeholder: "Name, e.g. Claude Code on laptop" });
+      const button = h("button", { class: st.agent.mcp_enabled ? "btn" : "btn primary", type: "submit", text: st.agent.mcp_enabled ? "Add token" : "Turn on" });
+      return h("form", {
+        class: "inline-form",
+        onSubmit: async (e) => {
+          e.preventDefault();
+          button.disabled = true;
+          try {
+            newAgentToken = await api("/api/settings/agent-tokens", { method: "POST", body: { name: name.value } });
+            await load();
+          } catch (err) {
+            if (err.status !== 401) toast(err.message);
+          } finally {
+            button.disabled = false;
+          }
+        },
+      }, name, button);
+    })();
+
     const agentCard = h("div", { class: "card" },
       h("h2", { text: "Agent access (MCP)" }),
-      h("p", { class: "sub", text: "Let AI agents query your transactions, read-only, over the network." }),
+      h("p", { class: "sub", text: "Let AI agents query your transactions, read-only, over the network. Make one token per client, so you can revoke one without touching the others." }),
       !st.agent.available
         ? h("p", { class: "small", text: "Needs the transactions database (DATABASE_URL)." })
-        : newAgentToken
-          ? [
-            h("div", { class: "status good", text: "Enabled" }),
-            h("p", { class: "small" }, h("strong", { text: "Copy this token now:" }), " it won't be shown again."),
-            copyable(newAgentToken),
-            h("p", { class: "small muted", text: "Add it to Claude Code:" }),
-            copyable(addCommand(newAgentToken)),
-            connectorHelp,
-          ]
-          : st.agent.mcp_enabled
+        : [
+          h("div", { class: st.agent.mcp_enabled ? "status good" : "status", text: st.agent.mcp_enabled ? "Enabled" : "Off" }),
+          newAgentToken
             ? [
-              h("div", { class: "status good", text: "Enabled" }),
-              h("p", { class: "small muted", text: "Agents connect to:" }),
-              h("pre", { class: "code", text: st.agent.mcp_url }),
+              h("p", { class: "small" }, h("strong", { text: `Copy the token for “${newAgentToken.name}” now:` }), " it won't be shown again."),
+              copyable(newAgentToken.token),
               h("p", { class: "small muted", text: "Add it to Claude Code:" }),
-              h("pre", { class: "code", text: addCommand("<your token>") }),
+              copyable(addCommand(newAgentToken.token)),
               connectorHelp,
             ]
-            : h("div", { class: "status", text: "Off" }),
-      st.agent.available && st.locked.agent_token
-        ? h("p", { class: "small muted", text: "The token is set by AGENT_API_TOKEN on the server." })
-        : null,
-      st.agent.available && !st.locked.agent_token
-        ? h("div", { class: "setting-actions" },
-          action(st.agent.mcp_enabled ? "New token" : "Turn on", async () => {
-            if (st.agent.mcp_enabled && !confirm("Make a new token? Agents using the old one stop working.")) return;
-            newAgentToken = (await api("/api/settings/agent-token", { method: "POST" })).token;
-            await load();
-          }, st.agent.mcp_enabled ? "btn" : "btn primary"),
-          st.agent.mcp_enabled
-            ? action("Turn off", async () => {
-              await api("/api/settings/agent-token", { method: "DELETE" });
-              newAgentToken = null;
-              await load();
-            }, "btn ghost")
-            : null)
-        : null);
+            : st.agent.mcp_enabled
+              ? [
+                h("p", { class: "small muted", text: "Agents connect to:" }),
+                h("pre", { class: "code", text: st.agent.mcp_url }),
+                h("p", { class: "small muted", text: "Add it to Claude Code:" }),
+                h("pre", { class: "code", text: addCommand("<your token>") }),
+                connectorHelp,
+              ]
+              : null,
+          tokenRows.length ? [h("h3", { class: "token-heading", text: "Tokens" }), h("ul", { class: "token-list" }, ...tokenRows)] : null,
+          st.agent.manageable ? newTokenForm : null,
+          (st.agent.tokens ?? []).filter((t) => !t.from_env).length > 1
+            ? h("div", { class: "setting-actions" },
+              action("Revoke all", async () => {
+                if (!confirm("Revoke every token? All agents stop working.")) return;
+                await api("/api/settings/agent-tokens", { method: "DELETE" });
+                newAgentToken = null;
+                await load();
+              }, "btn ghost"))
+            : null,
+        ]);
 
     const passwordCard = st.locked.password ? null : (() => {
       const error = h("p", { class: "error-text", role: "alert" });

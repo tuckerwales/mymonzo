@@ -43,7 +43,12 @@ describe("InstanceSettings", () => {
     const settings = await InstanceSettings.open(cfg, file);
     expect(cfg.oauth).toMatchObject({ clientId: "oauth2client_env", clientSecret: "env" });
     expect(cfg.webhookSecret).toBe("env-hook");
-    expect(cfg.agentApiToken).toBe("saved-token");
+    // The plain-text token older versions saved still works, but is now kept only as a hash.
+    expect(cfg.agentApiToken).toBeUndefined();
+    expect(settings.verifyAgentToken("saved-token")).toBeDefined();
+    expect(file.settings.agent_api_token).toBeUndefined();
+    expect(JSON.stringify(file.settings)).not.toContain("saved-token");
+    expect(settings.listAgentTokens()).toMatchObject([{ name: "Agent", hint: "oken", from_env: false }]);
     expect(settings.needsPassword).toBe(false);
     expect(settings.pendingSetupCode).toBeUndefined();
     expect(await settings.checkPassword("from-env")).toBe(true);
@@ -164,10 +169,52 @@ describe("setup wizard", () => {
   it("needs the database for agent access", async () => {
     const { post, settings } = await start();
     const cookie = (await post("/api/setup", { code: settings.pendingSetupCode!, password: "first password" })).headers.get("set-cookie")!.split(";")[0]!;
-    expect((await post("/api/settings/agent-token", {}, cookie)).status).toBe(503);
+    expect((await post("/api/settings/agent-tokens", {}, cookie)).status).toBe(503);
   });
 
-  it.skipIf(!process.env.TEST_DATABASE_URL)("turns agent access on and off from Settings", async () => {
+  it("keeps several agent tokens, hashed, and revokes them one at a time", async () => {
+    const file = new MemorySettingsFile();
+    const cfg = fresh({ webhookSecret: "hook" });
+    const settings = await InstanceSettings.open(cfg, file);
+    expect(settings.agentEnabled).toBe(false);
+
+    const a = await settings.createAgentToken("  Claude   Code ");
+    const b = await settings.createAgentToken("");
+    expect(a.token).toMatch(/^mm_/);
+    expect(a.info).toMatchObject({ name: "Claude Code", hint: a.token.slice(-4), last_used_at: null, from_env: false });
+    expect(b.info.name).toBe("Agent 2");
+    expect(settings.agentEnabled).toBe(true);
+    expect(JSON.stringify(file.settings)).not.toContain(a.token);
+
+    expect(settings.verifyAgentToken(a.token)).toBe(a.info.id);
+    expect(settings.verifyAgentToken(b.token)).toBe(b.info.id);
+    expect(settings.verifyAgentToken("mm_wrong")).toBeUndefined();
+    expect(settings.verifyAgentToken("")).toBeUndefined();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(file.settings.agent_tokens!.find((t) => t.id === a.info.id)!.last_used_at).toBeDefined();
+
+    await expect(settings.createAgentToken("x".repeat(61))).rejects.toThrow(/60 characters/);
+    expect(await settings.revokeAgentToken(a.info.id)).toBe(true);
+    expect(await settings.revokeAgentToken(a.info.id)).toBe(false);
+    expect(settings.verifyAgentToken(a.token)).toBeUndefined();
+    expect(settings.verifyAgentToken(b.token)).toBe(b.info.id);
+    await settings.revokeAllAgentTokens();
+    expect(settings.agentEnabled).toBe(false);
+    expect(file.settings.agent_tokens).toBeUndefined();
+  });
+
+  it("accepts AGENT_API_TOKEN alongside tokens made in the browser", async () => {
+    const cfg = fresh({ webhookSecret: "hook", agentApiToken: "env-token" });
+    const settings = await InstanceSettings.open(cfg, new MemorySettingsFile());
+    expect(settings.agentEnabled).toBe(true);
+    expect(settings.verifyAgentToken("env-token")).toBe("env");
+    const made = await settings.createAgentToken("phone");
+    expect(settings.verifyAgentToken(made.token)).toBe(made.info.id);
+    expect(settings.listAgentTokens().map((t) => t.from_env)).toEqual([true, false]);
+    await expect(settings.revokeAgentToken("env")).rejects.toThrow(/AGENT_API_TOKEN/);
+  });
+
+  it.skipIf(!process.env.TEST_DATABASE_URL)("adds and revokes agent tokens from Settings", async () => {
     const { base, post, settings } = await start({ databaseUrl: process.env.TEST_DATABASE_URL });
     const cookie = (await post("/api/setup", { code: settings.pendingSetupCode!, password: "first password" })).headers.get("set-cookie")!.split(";")[0]!;
     const mcp = (token: string) => fetch(`${base}/mcp`, {
@@ -177,14 +224,24 @@ describe("setup wizard", () => {
     });
     expect((await mcp("anything")).status).toBe(404);
 
-    const { token } = (await (await post("/api/settings/agent-token", {}, cookie)).json()) as any;
-    expect(token).toMatch(/^mm_/);
+    const first = (await (await post("/api/settings/agent-tokens", { name: "laptop" }, cookie)).json()) as any;
+    const second = (await (await post("/api/settings/agent-tokens", { name: "phone" }, cookie)).json()) as any;
+    expect(first.token).toMatch(/^mm_/);
+    expect(second.name).toBe("phone");
     expect((await mcp("wrong")).status).toBe(401);
-    expect((await mcp(token)).status).toBe(200);
+    expect((await mcp(first.token)).status).toBe(200);
+    expect((await mcp(second.token)).status).toBe(200);
     const status = (await (await fetch(`${base}/api/status`, { headers: { cookie } })).json()) as any;
-    expect(status.agent).toMatchObject({ available: true, mcp_enabled: true, mcp_url: `${base}/mcp` });
+    expect(status.agent).toMatchObject({ available: true, mcp_enabled: true, mcp_url: `${base}/mcp`, manageable: true });
+    expect(status.agent.tokens.map((t: any) => t.name)).toEqual(["laptop", "phone"]);
+    expect(JSON.stringify(status)).not.toContain(first.token);
 
-    await fetch(`${base}/api/settings/agent-token`, { method: "DELETE", headers: { cookie } });
-    expect((await mcp(token)).status).toBe(404);
+    expect((await fetch(`${base}/api/settings/agent-tokens/${first.id}`, { method: "DELETE", headers: { cookie } })).status).toBe(200);
+    expect((await fetch(`${base}/api/settings/agent-tokens/${first.id}`, { method: "DELETE", headers: { cookie } })).status).toBe(404);
+    expect((await mcp(first.token)).status).toBe(401);
+    expect((await mcp(second.token)).status).toBe(200);
+
+    await fetch(`${base}/api/settings/agent-tokens`, { method: "DELETE", headers: { cookie } });
+    expect((await mcp(second.token)).status).toBe(404);
   });
 });

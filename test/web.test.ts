@@ -94,7 +94,7 @@ describe("web server", () => {
     const monzo = new MonzoClient({ tokenStore, oauth: cfg.oauth });
     const auth = new WebAuth({ checkPassword: (p) => p === "pw", secret: "k", secureCookies: false });
     const routes = [];
-    if (opts.mcp && pool) routes.push(createMcpRoute(() => new AgentTools(pool!), () => "agent-secret"));
+    if (opts.mcp && pool) routes.push(createMcpRoute(() => new AgentTools(pool!), { agentEnabled: true, verifyAgentToken: (t) => (["agent-secret", "second-client"].includes(t) ? t : undefined) }));
     routes.push(createWebRoutes({
       config: cfg, auth, monzo, tokenStore, log: silentLogger, staticDir,
       queries: opts.db && pool ? new DashboardQueries(pool) : undefined,
@@ -272,6 +272,8 @@ describe("web server", () => {
       });
       expect((await viaKey("wrong")).status).toBe(401);
       expect((await viaKey("agent-secret")).status).toBe(200);
+      // Each client can have its own token.
+      expect((await call("second-client")).status).toBe(200);
     });
   });
 });

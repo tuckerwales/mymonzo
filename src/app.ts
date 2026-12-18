@@ -86,7 +86,7 @@ export async function createApp(opts: AppOptions) {
   });
 
   const routes: RouteHandler[] = [];
-  if (agentUrl) routes.push(createMcpRoute(getAgentTools, () => config.agentApiToken));
+  if (agentUrl) routes.push(createMcpRoute(getAgentTools, settings));
   routes.push(
     createWebRoutes({
       config,
